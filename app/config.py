@@ -25,3 +25,15 @@ class Settings(BaseSettings):
             database=self.postgres_db,
             query={"connect_timeout": "3"},
         )
+
+
+class AuthSettings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        hide_input_in_errors=True,
+    )
+
+    jwt_secret_key: SecretStr = Field(min_length=32)
+    jwt_access_token_expire_minutes: int = Field(default=30, ge=1, le=1440)
