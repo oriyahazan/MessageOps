@@ -3,7 +3,9 @@ from functools import lru_cache
 from typing import Annotated
 
 from fastapi import Depends
+from psycopg import OperationalError as PsycopgOperationalError
 from sqlalchemy import Engine, create_engine
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError, TimeoutError
 from sqlalchemy.orm import Session
 
 from app.config import Settings
@@ -16,7 +18,30 @@ def get_engine() -> Engine:
     )
 
 
+def is_database_unavailable(error: SQLAlchemyError) -> bool:
+    if isinstance(error, TimeoutError):
+        # QueuePool timed out waiting for a connection.
+        return True
+    if not isinstance(error, DBAPIError):
+        return False
+    if error.connection_invalidated:
+        return True
+
+    sqlstate = getattr(error.orig, "sqlstate", None)
+    if sqlstate is not None:
+        return sqlstate.startswith("08") or sqlstate in {
+            "53300",  # too_many_connections
+            "57P01",  # admin_shutdown
+            "57P02",  # crash_shutdown
+            "57P03",  # cannot_connect_now
+        }
+
+    # libpq can fail before a server supplies a SQLSTATE (e.g. connection refused).
+    return error.statement is None and isinstance(error.orig, PsycopgOperationalError)
+
+
 def get_session() -> Iterator[Session]:
+    # Closing the session rolls back any open transaction and releases its connection.
     with Session(get_engine(), expire_on_commit=False) as session:
         yield session
 

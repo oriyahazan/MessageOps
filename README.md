@@ -1,6 +1,6 @@
 # MessageOps
 
-MessageOps is a single-instance messaging system in development. Phase 2.2 adds user registration, login, and authenticated user discovery to the FastAPI application.
+MessageOps is a single-instance messaging system in development. Phase 2.3 adds private one-to-one conversations and persistent messages to the FastAPI application.
 
 ## Local setup in WSL
 
@@ -44,7 +44,7 @@ python -m alembic current
 python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
-Migration `0002` adds the users table after the `0001` baseline. The readiness probe checks connectivity with `SELECT 1`.
+Migration `0002` adds the users table after the `0001` baseline. Migration `0003` adds conversations and messages while preserving existing users. The readiness probe checks connectivity with `SELECT 1`.
 
 ```bash
 curl -i http://127.0.0.1:8000/
@@ -113,24 +113,138 @@ The optional `username` filter matches a literal, case-sensitive prefix. Results
 
 Access tokens can be reused until expiration. Rotating the signing key invalidates existing tokens. Registration and login have no application-level rate limits, and the duplicate-registration response reveals whether a username is taken.
 
+## Conversations and messages API
+
+All four endpoints require a bearer JWT. Use the recipient UUID from `GET /api/users` to create a private conversation.
+
+```http
+POST /api/conversations
+Authorization: Bearer <signed-jwt>
+Content-Type: application/json
+
+{"user_id":"f92c22ec-cdf0-4fa1-b5bf-ade317900ee9"}
+```
+
+HTTP 201 creates the conversation. HTTP 200 returns the same object if either participant already created it.
+
+```json
+{
+  "id": "78df8545-f3f8-4a3d-a3e7-c9063c373b44",
+  "user_one_id": "08ca141c-201f-4fe4-a332-120f20991eed",
+  "user_two_id": "f92c22ec-cdf0-4fa1-b5bf-ade317900ee9",
+  "created_at": "2026-11-30T12:00:00Z"
+}
+```
+
+`GET /api/conversations` with the same authorization header returns HTTP 200 and a JSON array of these objects for the authenticated user's conversations, newest first. Creating a conversation with yourself returns HTTP 422. Creating one with an unknown user returns HTTP 404.
+
+```http
+POST /api/conversations/78df8545-f3f8-4a3d-a3e7-c9063c373b44/messages
+Authorization: Bearer <signed-jwt>
+Content-Type: application/json
+
+{"client_message_id":"d2d90f35-c79e-44ab-a841-48ccf29157a8","content":"Hello!"}
+```
+
+HTTP 201 returns the stored message after commit. The server derives the sender identity from the JWT. Content must contain non-whitespace text and can contain up to 4,000 characters. The API preserves whitespace in accepted messages.
+
+```json
+{
+  "id": "bedc0f2a-09da-4167-b9f7-55d36d09cd61",
+  "conversation_id": "78df8545-f3f8-4a3d-a3e7-c9063c373b44",
+  "sender_id": "08ca141c-201f-4fe4-a332-120f20991eed",
+  "client_message_id": "d2d90f35-c79e-44ab-a841-48ccf29157a8",
+  "content": "Hello!",
+  "created_at": "2026-11-30T12:01:00Z"
+}
+```
+
+Generate a new UUID for each new message and reuse it with identical content when retrying. HTTP 200 returns the original message for a retry. Reusing the UUID with different content in the same conversation as the same sender returns HTTP 409. If a write returns HTTP 503 or no response, retry with the same UUID and content to recover the result if PostgreSQL already committed it.
+
+```http
+GET /api/conversations/78df8545-f3f8-4a3d-a3e7-c9063c373b44/messages?limit=20
+Authorization: Bearer <signed-jwt>
+```
+
+HTTP 200 returns a page of message objects. An empty page is `{"items":[],"next_cursor":null}`. For a nonempty page, `items` contains the same message objects as the POST response, newest first by creation time and then message UUID. `limit` defaults to 20 and accepts 1–100. When `next_cursor` is a UUID, pass it as `before=<next_cursor>` to fetch the next older page. A null cursor marks the end. A cursor outside the conversation returns HTTP 422. Message routes return HTTP 404 for both unknown conversations and conversations outside the authenticated user's membership.
+
+### Schema and transaction behavior
+
+- `conversations` has a UUID primary key, two non-null user foreign keys, and a timezone-aware creation timestamp. A check requires the first UUID to sort before the second, which prevents self-conversations and gives each pair one canonical order. A unique constraint covers that pair. The unique index serves lookups by the first participant, and a separate index serves lookups by the second.
+- `messages` has a UUID primary key, non-null conversation and sender foreign keys, a non-null client UUID, bounded content with a nonempty check, and a timezone-aware creation timestamp. The unique key is `(conversation_id, sender_id, client_message_id)`. Indexes support history queries by `(conversation_id, created_at, id)` and sender foreign-key lookups.
+- PostgreSQL resolves conflicting inserts through the unique constraints. Under its default read-committed isolation, a follow-up query reads the winning committed row. The API compares stored content exactly. Closing the request's session rolls back any open transaction after a database failure.
+
+### Known limitations
+
+Conversation lists are unpaginated. Message cursors are tied to stored messages and support backward history pagination. Pages are live reads, so they do not provide a snapshot or guarantee delivery of messages that commit late. This phase provides REST only and supports one-to-one conversations.
+
 ## Tests and configuration checks
 
 Run the full suite against a dedicated database on the local PostgreSQL server. Create it once with the following command.
 
 ```bash
 docker compose up -d --wait postgres
-docker compose exec -T postgres sh -c 'createdb -U "$POSTGRES_USER" messageops_test_phase22'
+docker compose exec -T postgres sh -c 'createdb -U "$POSTGRES_USER" messageops_test_phase23'
 ```
 
 ```bash
-MESSAGEOPS_TEST_DATABASE=messageops_test_phase22 python -m pytest -q
+POSTGRES_DB=messageops_test_phase23 python -m alembic upgrade head
+MESSAGEOPS_TEST_DATABASE=messageops_test_phase23 python -m pytest -q
 python -m pip check
 python -m alembic history
 python -m alembic heads
 python -m alembic upgrade head --sql
-POSTGRES_DB=messageops_test_phase22 python -m alembic current
-POSTGRES_DB=messageops_test_phase22 python -m alembic check
+POSTGRES_DB=messageops_test_phase23 python -m alembic current
+POSTGRES_DB=messageops_test_phase23 python -m alembic check
 docker compose --env-file .env.example config --quiet
 ```
 
 The integration fixture requires a database name beginning with `messageops_test_` distinct from the configured application database. It applies migrations there and uses randomly named test users so reruns can reuse the test database. Test rows remain in that database. Running pytest without `MESSAGEOPS_TEST_DATABASE` runs the tests that can operate without PostgreSQL and skips the integration cases. Offline SQL generation uses the database settings and works with PostgreSQL stopped.
+
+### Database outage and recovery
+
+Database-dependent API requests return HTTP 503 with `{"detail":"Database unavailable"}` for connection and availability failures. Readiness returns HTTP 503 with `{"status":"not_ready"}` and liveness remains HTTP 200. Other unhandled SQLAlchemy errors return a generic HTTP 500. The pool checks connections at checkout with `pool_pre_ping`. Waiting for a pooled connection and establishing a new PostgreSQL connection each have a three-second timeout. Requests can use the database again after it returns. The application does not replay failed writes.
+
+Use a separate Compose project with an unused local port. Run these commands from the repository root with the virtual environment active.
+
+```bash
+outage_project="messageops-outage-$(date +%s)"
+export POSTGRES_PORT=55432 POSTGRES_DB=messageops_test_manual_outage
+docker compose -p "$outage_project" up -d --wait postgres
+python -m alembic upgrade head
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8001 &
+outage_api_pid=$!
+```
+
+Once Uvicorn is listening, create a test user and obtain a token without printing it.
+
+```bash
+outage_url=http://127.0.0.1:8001
+outage_password=$(python -c 'from secrets import token_urlsafe; print(token_urlsafe(24))')
+outage_credentials=$(printf '{"username":"outage_test","password":"%s"}' "$outage_password")
+curl -fsS -H 'Content-Type: application/json' -d "$outage_credentials" "$outage_url/api/auth/register"
+outage_token=$(curl -fsS -H 'Content-Type: application/json' -d "$outage_credentials" "$outage_url/api/auth/login" |
+  python -c 'import json, sys; print(json.load(sys.stdin)["access_token"])')
+```
+
+Stop only the isolated project. Expect HTTP 200, 503, 503, and 503 in that order.
+
+```bash
+docker compose -p "$outage_project" stop postgres
+curl -si "$outage_url/health/live"
+curl -si "$outage_url/health/ready"
+curl -si -H "Authorization: Bearer $outage_token" "$outage_url/api/users"
+curl -si -H 'Content-Type: application/json' -d "$outage_credentials" "$outage_url/api/auth/login"
+```
+
+Start PostgreSQL again with Uvicorn still running. Expect HTTP 200 for all three requests. The login command prints only the status to keep the new token out of the terminal output.
+
+```bash
+docker compose -p "$outage_project" up -d --wait postgres
+curl -si "$outage_url/health/ready"
+curl -si -H "Authorization: Bearer $outage_token" "$outage_url/api/users"
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Content-Type: application/json' -d "$outage_credentials" "$outage_url/api/auth/login"
+kill "$outage_api_pid"
+docker compose -p "$outage_project" stop postgres
+unset POSTGRES_PORT POSTGRES_DB outage_project outage_api_pid outage_url outage_password outage_credentials outage_token
+```
