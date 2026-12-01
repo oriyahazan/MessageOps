@@ -50,3 +50,6 @@ class WebSocketSettings(BaseSettings):
     ws_outbound_queue_size: int = Field(default=16, ge=1, le=256)
     ws_send_timeout_seconds: float = Field(default=2, gt=0, le=30)
     ws_max_connections: int = Field(default=256, ge=1, le=10000)
+    ws_poll_interval_seconds: float = Field(default=2, gt=0, le=60)
+    ws_replay_batch_size: int = Field(default=32, ge=1, le=256)
+    ws_max_subscriptions: int = Field(default=16, ge=1, le=256)

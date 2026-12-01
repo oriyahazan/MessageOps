@@ -32,10 +32,13 @@ Keep the key private and use a different key for each environment. Restart the a
 | `JWT_ACCESS_TOKEN_EXPIRE_MINUTES` | `30` | Access token lifetime in minutes, from 1 through 1440 |
 | `WS_ALLOWED_ORIGINS` | `["http://localhost:8000","http://127.0.0.1:8000"]` | JSON array of exact browser Origin values |
 | `WS_AUTH_TIMEOUT_SECONDS` | `5` | Deadline from upgrade through token and user verification |
-| `WS_MAX_FRAME_BYTES` | `4096` | UTF-8 byte limit for the application authentication message |
+| `WS_MAX_FRAME_BYTES` | `4096` | UTF-8 byte limit per inbound application frame |
 | `WS_OUTBOUND_QUEUE_SIZE` | `16` | Number of queued messages per authenticated connection |
 | `WS_SEND_TIMEOUT_SECONDS` | `2` | Timeout for each application send or close |
 | `WS_MAX_CONNECTIONS` | `256` | Maximum pending and authenticated connections per worker |
+| `WS_MAX_SUBSCRIPTIONS` | `16` | Maximum conversation subscriptions per connection |
+| `WS_REPLAY_BATCH_SIZE` | `32` | Maximum message rows per delivery query |
+| `WS_POLL_INTERVAL_SECONDS` | `2` | Idle interval before reading PostgreSQL again |
 
 Compose runs PostgreSQL with a named data volume and publishes the port on loopback only. Change `POSTGRES_PORT` if the default is already in use. PostgreSQL applies its initialization settings when the volume is empty. Keep your connection settings consistent with the database already initialized in that volume.
 
@@ -185,15 +188,57 @@ HTTP 200 returns a page of message objects. An empty page is `{"items":[],"next_
 
 Conversation lists are unpaginated. Message cursors are tied to stored messages and support backward history pagination. Pages are live reads, so they do not provide a snapshot or guarantee delivery of messages that commit late. Conversation and message operations use REST and support one-to-one conversations.
 
-## WebSocket authentication
+## WebSocket authentication and delivery
 
-Connect to `/api/ws` and send `{"type":"auth","token":"<access token>"}` as the first text message. The token comes from `POST /api/auth/login`. After JWT verification and PostgreSQL user lookup, the server replies with `{"type":"auth_ok"}`. The socket then stays idle until the client disconnects or the token expires. Additional client messages are policy violations. To use a fresh token, open a new connection and authenticate again.
+Connect to `/api/ws` and send `{"type":"auth","token":"<access token>"}` as the first text message. The token comes from `POST /api/auth/login`. After JWT verification and PostgreSQL user lookup, the server replies with `{"type":"auth_ok"}`. To use a fresh token, open a new connection and authenticate again.
 
 Browser Origins must exactly match a configured value, including scheme and port. Clients that omit Origin still need a valid token. Query strings are rejected. Use `wss://` outside local development and keep frame-level debug logging disabled. Configure upstream components to omit query strings from access logs.
 
 The application uses close code `1008` for policy and authentication failures, `1013` for database availability, lookup timeout, and capacity failures, and `1011` for unexpected database errors. Lifespan cleanup closes remaining connections with `1001` when it controls the close. The ASGI server can close connections earlier during shutdown. The Uvicorn transport limit applies before the ASGI message reaches the application and uses `1009`; keep `--ws-max-size` slightly above `WS_MAX_FRAME_BYTES` to allow application-level rejection near the configured limit.
 
-Run one ASGI worker. Each authenticated socket has a dedicated writer and a bounded queue. The per-worker limit includes connections awaiting authentication. Database lookups use short-lived sessions in worker threads with a three-second PostgreSQL statement timeout. An expired authentication deadline closes the socket immediately while a running synchronous lookup finishes and releases its session. Conversation subscriptions, message broadcasting, and recovery are outside this phase.
+Run one ASGI worker. Each authenticated socket has a dedicated writer and a bounded queue. The per-worker limit includes connections awaiting authentication. Database lookups use short-lived sessions in worker threads with a three-second PostgreSQL statement timeout. An expired authentication deadline closes the socket immediately while a running synchronous lookup finishes and releases its session.
+
+After `auth_ok`, send a subscription for each conversation to follow. The
+`after` checkpoint is exclusive. Use `"0"` to replay from the beginning.
+
+```json
+{"type":"subscribe","conversation_id":"30000000-0000-4000-8000-000000000001","after":"41"}
+{"type":"message","position":"42","message":{"id":"30000000-0000-4000-8000-000000000002","conversation_id":"30000000-0000-4000-8000-000000000001","sender_id":"30000000-0000-4000-8000-000000000003","client_message_id":"30000000-0000-4000-8000-000000000004","content":"Hello","created_at":"2026-12-01T12:00:00Z"}}
+{"type":"caught_up","conversation_id":"30000000-0000-4000-8000-000000000001","position":"42"}
+```
+
+Each line is a separate frame. Positions are canonical decimal strings in
+the range 0 through 9223372036854775807. A client can use JavaScript
+`BigInt` for comparisons and keep positions as strings in JSON and storage.
+Malformed frames, unavailable conversations (including nonmembership),
+checkpoints above the committed head, and attempts to change the checkpoint
+of an active subscription close the connection with `1008`. Repeating the
+same subscription and checkpoint is ignored. Exceeding the subscription
+limit or exhausting the writer's time budget closes with `1013`.
+Subscriptions last until disconnect. Frames from different conversations
+can interleave.
+
+The server registers the subscription before the first read, takes the
+committed head from that read, and replays through that head in ascending
+position order. It queues `caught_up` after the replay, including when the
+checkpoint already equals the head. Each read checks membership and reads
+rows in one PostgreSQL snapshot, then releases the session before queueing
+frames. The same subscription task immediately checks for newer rows and
+continues in order. REST commits both the message and head before signaling
+the worker. Wake-ups coalesce per subscription, and periodic PostgreSQL reads
+cover missed wake-ups. Active subscriptions each generate idle polling load.
+A retryable database failure closes the socket with `1013`.
+
+Recovery is at least once when clients reconnect and resume from their last
+durably applied checkpoint. The future frontend must persist a checkpoint per
+user and conversation, deduplicate by message ID, and advance the checkpoint
+only after successfully applying every contiguous message through that
+position. If the application crashes after applying a message but before
+saving the checkpoint, it may receive that message again. Treat `caught_up`
+as a replay boundary and continue consuming live frames. After a retryable
+close, reconnect with backoff, authenticate with a valid token, and resubscribe
+using the persisted checkpoints. Obtain a fresh token when the prior token
+expires.
 
 ### Manual verification on an isolated database
 
@@ -242,6 +287,18 @@ with connect(f"ws://{base}/api/ws", origin="https://other.example") as socket:
 print("WebSocket authentication and Origin rejection passed")
 PY
 ```
+
+To verify live delivery and recovery on the same isolated server, register a
+second disposable user, then create a conversation with their user ID via
+`POST /api/conversations`. Authenticate a WebSocket with the first user's
+token, subscribe with `after: "0"`, and expect `caught_up` at position
+`"0"`. With that socket open, POST a message to
+`/api/conversations/{conversation_id}/messages` and check for a `message`
+at `"1"` with the REST response's ID. Retry using the same
+`client_message_id` and content and check for HTTP 200 with the same ID.
+Close the socket, POST another message with a fresh client message ID, and
+reconnect and subscribe with `after: "1"`. Expect position `"2"` followed
+by `caught_up` at `"2"`. Keep tokens and message contents out of logs.
 
 ## Tests and configuration checks
 

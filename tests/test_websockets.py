@@ -1,4 +1,5 @@
 import asyncio
+from threading import Event
 from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
@@ -12,7 +13,8 @@ from sqlalchemy import event
 from app.config import WebSocketSettings
 from app.main import app
 from app.security import JWT_ALGORITHM, create_access_token
-from app.websockets import Connection, TRY_AGAIN_LATER
+from app import websockets
+from app.websockets import Connection, ConnectionManager, TRY_AGAIN_LATER
 
 ORIGIN = {"Origin": "http://127.0.0.1:8000"}
 
@@ -125,13 +127,17 @@ def test_authentication_deadline_and_capacity(monkeypatch):
 
 
 def test_token_expiration_during_connection(integration_client, identity, auth_settings):
-    user_id, _ = identity
+    user_id, token = identity
+    conversation = create_conversation(integration_client, token)
     token = signed_token(auth_settings, user_id, 2)
     with integration_client.websocket_connect("/api/ws") as socket:
         auth_frame(socket, token)
         assert socket.receive_json() == {"type": "auth_ok"}
+        subscribe(socket, conversation)
+        assert_caught_up(socket, conversation, "0")
         assert_close(socket, 1008)
     assert registry(integration_client) == {}
+    assert not app.state.websocket_manager.watchers
 
 
 def test_database_unavailable(integration_client, isolated_database, identity, caplog):
@@ -149,16 +155,12 @@ def test_database_unavailable(integration_client, isolated_database, identity, c
     finally:
         event.remove(isolated_database, "do_connect", refuse_connection)
     assert registry(integration_client) == {}
-    assert "WebSocket authentication database operation failed" in caplog.text
+    assert "WebSocket database operation failed" in caplog.text
     assert token not in caplog.text
     assert "private connection details" not in caplog.text
 
 
 def test_lookup_deadline(monkeypatch, auth_settings):
-    from threading import Event
-
-    from app import websockets
-
     release = Event()
     monkeypatch.setenv("WS_AUTH_TIMEOUT_SECONDS", "0.1")
     monkeypatch.setattr(websockets, "check_user_exists", lambda _: release.wait(2))
@@ -173,9 +175,12 @@ def test_lookup_deadline(monkeypatch, auth_settings):
 def test_shutdown_closes_authenticated_and_pending_connections(integration_client, identity):
     _, token = identity
     client = integration_client
+    conversation = create_conversation(client, token)
     with client.websocket_connect("/api/ws") as authenticated:
         auth_frame(authenticated, token)
         assert authenticated.receive_json() == {"type": "auth_ok"}
+        subscribe(authenticated, conversation)
+        assert_caught_up(authenticated, conversation, "0")
         with client.websocket_connect("/api/ws") as pending:
             # Invoke the same shutdown hook used by lifespan while sockets are open.
             client.portal.call(app.state.websocket_manager.shutdown)
@@ -183,6 +188,7 @@ def test_shutdown_closes_authenticated_and_pending_connections(integration_clien
             assert_close(pending, 1001)
             assert registry(client) == {}
             assert not app.state.websocket_manager.handlers
+            assert not app.state.websocket_manager.watchers
 
 
 @pytest.mark.parametrize("overflow", [True, False])
@@ -208,8 +214,9 @@ def test_slow_writer_isolated_and_queue_bounded(overflow):
         slow_socket, fast_socket = Socket(True), Socket(False)
         slow = Connection(slow_socket, expires_at, settings)
         fast = Connection(fast_socket, expires_at, settings)
-        slow_task = asyncio.create_task(slow.run())
-        fast_task = asyncio.create_task(fast.run())
+        manager = ConnectionManager(settings)
+        slow_task = asyncio.create_task(slow.run(manager, uuid4()))
+        fast_task = asyncio.create_task(fast.run(manager, uuid4()))
         try:
             slow.enqueue({"type": "first"})
             await asyncio.wait_for(slow_socket.started.wait(), 1)
@@ -228,3 +235,199 @@ def test_slow_writer_isolated_and_queue_bounded(overflow):
             await asyncio.gather(fast_task, slow_task, return_exceptions=True)
 
     asyncio.run(exercise())
+
+
+def create_conversation(client, token):
+    credentials = {"username": f"peer_{uuid4().hex[:16]}", "password": uuid4().hex}
+    peer = client.post("/api/auth/register", json=credentials)
+    assert peer.status_code == 201
+    result = client.post(
+        "/api/conversations", headers={"Authorization": f"Bearer {token}"},
+        json={"user_id": peer.json()["id"]},
+    )
+    assert result.status_code == 201
+    return result.json()["id"]
+
+
+def post_message(client, token, conversation, payload=None):
+    if payload is None:
+        payload = {"client_message_id": str(uuid4()), "content": "test message"}
+    return client.post(
+        f"/api/conversations/{conversation}/messages",
+        headers={"Authorization": f"Bearer {token}"}, json=payload,
+    )
+
+
+def subscribe(socket, conversation, after="0"):
+    socket.send_json({"type": "subscribe", "conversation_id": conversation, "after": after})
+
+
+def assert_caught_up(socket, conversation, position):
+    assert socket.receive_json() == {
+        "type": "caught_up", "conversation_id": conversation, "position": position,
+    }
+
+
+def assert_message(socket, result, position):
+    assert socket.receive_json() == {
+        "type": "message", "position": position, "message": result.json(),
+    }
+
+
+@pytest.mark.parametrize("after", [0, None, "-1", "00", "1.0", "١", "9223372036854775808", "1"])
+def test_invalid_or_future_checkpoint(integration_client, identity, after):
+    _, token = identity
+    conversation = create_conversation(integration_client, token)
+    with integration_client.websocket_connect("/api/ws") as socket:
+        auth_frame(socket, token)
+        assert socket.receive_json() == {"type": "auth_ok"}
+        subscribe(socket, conversation, after)
+        assert_close(socket, 1008)
+
+
+def test_unauthorized_subscription(integration_client, identity):
+    _, token = identity
+    credentials = {"username": f"other_{uuid4().hex[:16]}", "password": uuid4().hex}
+    assert integration_client.post("/api/auth/register", json=credentials).status_code == 201
+    other = integration_client.post("/api/auth/login", json=credentials).json()["access_token"]
+    conversation = create_conversation(integration_client, other)
+    with integration_client.websocket_connect("/api/ws") as socket:
+        auth_frame(socket, token)
+        assert socket.receive_json() == {"type": "auth_ok"}
+        subscribe(socket, conversation)
+        assert_close(socket, 1008)
+
+
+def test_live_replay_reconnect_and_idempotency(integration_client, identity, monkeypatch):
+    monkeypatch.setattr(app.state.websocket_manager.settings, "ws_replay_batch_size", 1)
+    client = integration_client
+    _, token = identity
+    conversation = create_conversation(client, token)
+    payload = {"client_message_id": str(uuid4()), "content": "first"}
+    with client.websocket_connect("/api/ws") as socket:
+        auth_frame(socket, token)
+        assert socket.receive_json() == {"type": "auth_ok"}
+        subscribe(socket, conversation)
+        assert_caught_up(socket, conversation, "0")
+        subscribe(socket, conversation)
+        first = post_message(client, token, conversation, payload)
+        assert first.status_code == 201
+        assert_message(socket, first, "1")
+        retry = post_message(client, token, conversation, payload)
+        assert retry.status_code == 200
+        assert retry.json() == first.json()
+        second = post_message(client, token, conversation)
+        assert_message(socket, second, "2")
+    third = post_message(client, token, conversation)
+    with client.websocket_connect("/api/ws") as socket:
+        auth_frame(socket, token)
+        assert socket.receive_json() == {"type": "auth_ok"}
+        subscribe(socket, conversation, "1")
+        assert_message(socket, second, "2")
+        assert_message(socket, third, "3")
+        assert_caught_up(socket, conversation, "3")
+    assert not app.state.websocket_manager.watchers
+
+
+def test_concurrent_commit_during_replay_and_missed_wake(integration_client, identity, monkeypatch):
+    client = integration_client
+    _, token = identity
+    conversation = create_conversation(client, token)
+    first = post_message(client, token, conversation)
+    manager = app.state.websocket_manager
+    monkeypatch.setattr(manager, "notify_committed", lambda _: None)
+    monkeypatch.setattr(manager.settings, "ws_poll_interval_seconds", 0.05)
+    captured, release = Event(), Event()
+    original = websockets.read_batch
+
+    def pause_first_read(*args):
+        batch = original(*args)
+        if not captured.is_set():
+            captured.set()
+            assert release.wait(5)
+        return batch
+
+    monkeypatch.setattr(websockets, "read_batch", pause_first_read)
+    with client.websocket_connect("/api/ws") as socket:
+        auth_frame(socket, token)
+        assert socket.receive_json() == {"type": "auth_ok"}
+        subscribe(socket, conversation)
+        try:
+            assert captured.wait(5)
+            second = post_message(client, token, conversation)
+            assert second.status_code == 201
+        finally:
+            release.set()
+        assert_message(socket, first, "1")
+        assert_caught_up(socket, conversation, "1")
+        assert_message(socket, second, "2")
+        third = post_message(client, token, conversation)
+        assert_message(socket, third, "3")
+
+
+def test_rollback_and_multiple_subscriptions(integration_client, identity, monkeypatch):
+    from sqlalchemy.exc import SQLAlchemyError
+    from sqlalchemy.orm import Session
+
+    client = integration_client
+    _, token = identity
+    first = create_conversation(client, token)
+    second = create_conversation(client, token)
+    manager = app.state.websocket_manager
+    notifications = []
+    original = manager.notify_committed
+
+    def notify(conversation):
+        notifications.append(str(conversation))
+        original(conversation)
+
+    monkeypatch.setattr(manager, "notify_committed", notify)
+
+    def fail_commit(session):
+        session.flush()
+        raise SQLAlchemyError("forced rollback")
+
+    with client.websocket_connect("/api/ws") as one, client.websocket_connect("/api/ws") as two:
+        for socket in (one, two):
+            auth_frame(socket, token)
+            assert socket.receive_json() == {"type": "auth_ok"}
+            subscribe(socket, first)
+            assert_caught_up(socket, first, "0")
+        subscribe(one, second)
+        assert_caught_up(one, second, "0")
+        event.listen(Session, "before_commit", fail_commit)
+        try:
+            assert post_message(client, token, first).status_code == 500
+        finally:
+            event.remove(Session, "before_commit", fail_commit)
+        assert not notifications
+        committed = post_message(client, token, first)
+        assert_message(one, committed, "1")
+        assert_message(two, committed, "1")
+        assert_message(one, post_message(client, token, second), "1")
+        assert notifications == [first, second]
+    assert not manager.watchers
+
+
+def test_delivery_database_unavailable(integration_client, identity, isolated_database, monkeypatch):
+    client = integration_client
+    _, token = identity
+    conversation = create_conversation(client, token)
+    manager = app.state.websocket_manager
+    monkeypatch.setattr(manager.settings, "ws_poll_interval_seconds", 0.05)
+
+    def refuse_connection(dialect, record, args, kwargs):
+        raise psycopg.OperationalError("connection unavailable")
+
+    with client.websocket_connect("/api/ws") as socket:
+        auth_frame(socket, token)
+        assert socket.receive_json() == {"type": "auth_ok"}
+        subscribe(socket, conversation)
+        assert_caught_up(socket, conversation, "0")
+        event.listen(isolated_database, "do_connect", refuse_connection)
+        try:
+            isolated_database.dispose()
+            assert_close(socket, 1013)
+        finally:
+            event.remove(isolated_database, "do_connect", refuse_connection)
+    assert not manager.watchers

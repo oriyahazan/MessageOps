@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, HTTPException, Query, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select, tuple_
 from sqlalchemy.dialects.postgresql import insert
@@ -77,7 +77,7 @@ def list_messages(
 )
 def send_message(
     request: MessageCreate, conversation: MemberConversation, current_user: CurrentUser,
-    session: DatabaseSession, response: Response,
+    session: DatabaseSession, response: Response, http_request: Request,
 ):
     # The membership check loaded this row before locking it. Refresh the
     # identity-map entry so a waiting writer sees the latest committed counter.
@@ -95,6 +95,7 @@ def send_message(
         .returning(Message)
     )
     message = session.scalar(statement)
+    created = message is not None
     if message is None:
         message = session.scalars(select(Message).filter_by(**key)).one()
         if message.content != request.content:
@@ -104,5 +105,9 @@ def send_message(
         conversation.last_message_position = position
 
     session.commit()
+    if created:
+        manager = getattr(http_request.app.state, "websocket_manager", None)
+        if manager is not None:
+            manager.notify_committed(conversation.id)
 
     return message
