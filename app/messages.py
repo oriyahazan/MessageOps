@@ -10,6 +10,7 @@ from sqlalchemy.dialects.postgresql import insert
 from app.conversations import MemberConversation
 from app.database import DatabaseSession
 from app.models import Message
+from app.observability import message_duplicates, messages_committed
 from app.security import CurrentUser
 
 router = APIRouter(prefix="/api/conversations/{conversation_id}/messages", tags=["messages"])
@@ -106,8 +107,12 @@ def send_message(
 
     session.commit()
     if created:
+        messages_committed.inc()
         manager = getattr(http_request.app.state, "websocket_manager", None)
         if manager is not None:
             manager.notify_committed(conversation.id)
+
+    else:
+        message_duplicates.inc()
 
     return message

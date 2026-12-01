@@ -1,14 +1,18 @@
+import logging
 from collections.abc import Iterator
 from functools import lru_cache
 from typing import Annotated
 
 from fastapi import Depends
 from psycopg import OperationalError as PsycopgOperationalError
+from psycopg.errors import QueryCanceled
+from pydantic import ValidationError
 from sqlalchemy import Engine, create_engine
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError, TimeoutError
 from sqlalchemy.orm import Session
 
 from app.config import Settings
+from app.observability import database_failures, log_event
 
 
 @lru_cache(maxsize=1)
@@ -38,6 +42,22 @@ def is_database_unavailable(error: SQLAlchemyError) -> bool:
 
     # libpq can fail before a server supplies a SQLSTATE (e.g. connection refused).
     return error.statement is None and isinstance(error.orig, PsycopgOperationalError)
+
+
+def record_database_failure(
+    error: SQLAlchemyError | ValidationError | None, *, log: bool = True,
+) -> None:
+    if isinstance(error, ValidationError):
+        category = "configuration"
+    elif error is None or isinstance(error, TimeoutError) or (
+        isinstance(error, DBAPIError) and isinstance(error.orig, QueryCanceled)
+    ):
+        category = "timeout"
+    else:
+        category = "unavailable" if is_database_unavailable(error) else "operation"
+    database_failures.labels(category).inc()
+    if log:
+        log_event("database_operation_failed", logging.WARNING, reason=category)
 
 
 def get_session() -> Iterator[Session]:

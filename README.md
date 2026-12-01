@@ -412,3 +412,62 @@ kill "$outage_api_pid"
 docker compose -p "$outage_project" stop postgres
 unset POSTGRES_PORT POSTGRES_DB outage_project outage_api_pid outage_url outage_password outage_credentials outage_token
 ```
+
+## Application observability
+
+MessageOps writes one JSON object per log line to stdout. Set `LOG_LEVEL` in
+the environment or `.env` to `DEBUG`, `INFO`, `WARNING`, `ERROR`, or
+`CRITICAL`. The default and fallback are `INFO`. Logs have a UTC
+`timestamp`, `severity`, `service` (`messageops`), and `event`.
+HTTP responses include a generated `X-Request-ID`, including error responses.
+The application uses the same ID in related request logs and ignores IDs
+supplied by clients. Request summaries include the method, route template,
+status, and duration in milliseconds.
+
+Successful delivery polls and routine health and scrape requests omit request
+summaries. Readiness logs transitions into failure and recovery as observed
+by existing probes. PostgreSQL and HTTP/WebSocket error logs use predefined
+events and categories. Uvicorn access and protocol information logs are
+suppressed, and warnings and errors are formatted without raw messages or
+tracebacks. Log output excludes request URLs, headers, bodies, credentials,
+private message content, and database exception text.
+
+```bash
+curl -i http://127.0.0.1:8000/
+curl -i http://127.0.0.1:8000/health/ready
+curl -fsS http://127.0.0.1:8000/metrics
+```
+
+`GET /metrics` serves Prometheus text exposition from an in-memory registry.
+Scraping works with PostgreSQL down and performs no database queries. The
+endpoint has no application authentication. Keep it on the internal network
+and **exclude `/metrics` from the production ingress**.
+
+| Metric | Type | Labels | Semantics |
+| --- | --- | --- | --- |
+| `messageops_http_requests_total` | Counter | `method`, `route`, `status` | One per HTTP request that started an HTTP response, recorded when ASGI processing ends. Excludes `/health/live`, `/health/ready`, and `/metrics`. |
+| `messageops_http_request_duration_seconds` | Histogram | `method`, `route` | Time from ASGI entry until processing ends for the same requests, in seconds. Histogram buckets have the standard `le` label. |
+| `messageops_ws_active_connections` | Gauge | — | Authenticated, registered WebSocket connections. |
+| `messageops_ws_active_subscriptions` | Gauge | — | WebSocket subscriptions after the first successful membership and cursor check, until the subscription task exits. |
+| `messageops_ws_connections_total` | Counter | — | WebSockets registered after authentication. |
+| `messageops_ws_disconnections_total` | Counter | `reason` | Ended accepted WebSockets, including pre-authentication rejections. Reasons are `peer`, `policy`, `expired`, `slow_client`, `subscription_limit`, `capacity`, `database`, `shutdown`, and `internal`. |
+| `messageops_ws_auth_failures_total` | Counter | — | Rejected authentication frames or credentials, authentication deadlines, and database errors during authentication. Origin and capacity rejections and peer disconnects during authentication are excluded. |
+| `messageops_ws_subscription_failures_total` | Counter | — | Rejections for malformed subscription requests, conflicting checkpoints, membership or cursor checks, and subscription limits, plus backend errors during initial validation. |
+| `messageops_messages_committed_total` | Counter | — | Newly inserted messages counted after a successful commit. |
+| `messageops_message_duplicates_total` | Counter | — | Successful same-content idempotent submissions, counted after commit. Content conflicts are excluded. |
+| `messageops_message_delivery_total` | Counter | `transport` | For `http`, message items included in successful delivery-poll results. For `websocket`, message frames for which the ASGI send completed, including replay. Repeated delivery to different connections or across reconnects counts again. Client receipt is unconfirmed. |
+| `messageops_message_replay_total` | Counter | — | Subset of WebSocket deliveries through each subscription's initial committed head. Control frames are excluded. |
+| `messageops_delivery_failures_total` | Counter | `transport` | HTTP delivery-poll backend failures and WebSocket subscription drain errors, enqueue timeouts, or failed message/control frame sends during delivery. Policy rejections are excluded. |
+| `messageops_database_failures_total` | Counter | `category` | One per failed database operation observed by the REST error handler, readiness probe, or WebSocket lifecycle. Categories are `unavailable` for connectivity errors, `timeout` for pool/statement or authentication lookup deadlines, `operation` for other SQLAlchemy errors, and `configuration` for invalid readiness database settings. Expected application conflicts are excluded. |
+
+HTTP route labels come from registered templates, a fixed asset route, or
+`<unmatched>`. Nonstandard methods map to `OTHER`. No per-user,
+per-conversation, per-message, or per-request metric labels are emitted.
+Prometheus client counters and histograms also expose their standard creation
+timestamps. Use `/health/ready` to check current database readiness. A past
+database failure does not determine current availability.
+
+Metrics are process-local and reset on process restart. Keep the existing
+single-worker deployment model. Future Kubernetes monitoring should scrape
+each application instance directly so Prometheus can handle counter resets
+and aggregate rates across instances.

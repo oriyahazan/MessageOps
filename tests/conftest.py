@@ -1,3 +1,4 @@
+import logging
 import os
 from secrets import token_urlsafe
 
@@ -5,6 +6,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
+from _pytest.logging import LogCaptureHandler
 
 from app.config import Settings
 from app.database import get_engine
@@ -45,3 +47,14 @@ def auth_settings(monkeypatch):
 def integration_client(isolated_database, auth_settings):
     with TestClient(app) as client:
         yield client
+
+
+@pytest.fixture
+def application_logs():
+    logger = logging.getLogger("app.observability")
+    handler = LogCaptureHandler()
+    logger.addHandler(handler)
+    try:
+        yield handler
+    finally:
+        logger.removeHandler(handler)

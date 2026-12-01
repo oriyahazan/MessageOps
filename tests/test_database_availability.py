@@ -3,8 +3,10 @@ from uuid import uuid4
 import psycopg
 from sqlalchemy import event
 
+from app.observability import database_failures
 
-def test_database_outage_and_recovery(integration_client, isolated_database, caplog):
+
+def test_database_outage_and_recovery(integration_client, isolated_database, application_logs):
     client = integration_client
     credentials = {"username": f"test_{uuid4().hex[:16]}", "password": uuid4().hex}
     other_credentials = {**credentials, "username": f"test_{uuid4().hex[:16]}"}
@@ -31,6 +33,7 @@ def test_database_outage_and_recovery(integration_client, isolated_database, cap
     # Keep the engine, TestClient, and the application alive across recovery.
     isolated_database.dispose()
     event.listen(isolated_database, "do_connect", refuse_connection)
+    baseline = database_failures.labels("unavailable")._value.get()
     try:
         assert client.get("/health/live").json() == {"status": "alive"}
         ready = client.get("/health/ready")
@@ -49,17 +52,23 @@ def test_database_outage_and_recovery(integration_client, isolated_database, cap
             response = client.request(method, path, headers=request_headers, json=body)
             assert response.status_code == 503
             assert response.json() == {"detail": "Database unavailable"}
+        assert client.get("/metrics").status_code == 200
     finally:
         event.remove(isolated_database, "do_connect", refuse_connection)
 
-    assert "Database unavailable for POST /api/auth/login" in caplog.text
-    assert "Database unavailable for POST /api/conversations/{conversation_id}/messages" in caplog.text
+    assert database_failures.labels("unavailable")._value.get() == baseline + 7
+    failures = [record for record in application_logs.records
+                if record.message == "database_operation_failed"]
+    assert len(failures) == 6
+    assert all(record.reason == "unavailable" and record.request_id for record in failures)
+    assert "message_persistence_failed" in application_logs.stream.getvalue()
     for private_value in (
         token, credentials["password"], message["content"], "private connection information"
     ):
-        assert private_value not in caplog.text
+        assert private_value not in application_logs.stream.getvalue()
 
     assert client.get("/health/ready").json() == {"status": "ready"}
+    assert "database_readiness_recovered" in application_logs.stream.getvalue()
     assert client.post(login, json=credentials).status_code == 200
     assert client.get("/api/users", headers=headers).status_code == 200
     assert client.post(conversations, headers=headers, json=recipient).status_code == 200

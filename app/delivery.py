@@ -9,6 +9,7 @@ from app.conversations import membership
 from app.database import get_engine
 from app.messages import MessageView
 from app.models import Conversation, Message
+from app.observability import message_delivery
 from app.security import CurrentUser
 
 router = APIRouter()
@@ -27,6 +28,7 @@ def poll_delivery(
         raise HTTPException(404, "Conversation not found")
     if position > head:
         raise HTTPException(422, "Invalid message position")
+    message_delivery.labels("http").inc(len(rows))
     return {
         "position": str(head),
         "items": [

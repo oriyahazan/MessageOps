@@ -12,6 +12,10 @@ from sqlalchemy import event
 
 from app.config import WebSocketSettings
 from app.main import app
+from app.observability import (
+    message_delivery, message_duplicates, message_replay, messages_committed,
+    ws_active, ws_subscriptions,
+)
 from app.security import JWT_ALGORITHM, create_access_token
 from app import websockets
 from app.websockets import Connection, ConnectionManager, TRY_AGAIN_LATER
@@ -140,7 +144,7 @@ def test_token_expiration_during_connection(integration_client, identity, auth_s
     assert not app.state.websocket_manager.watchers
 
 
-def test_database_unavailable(integration_client, isolated_database, identity, caplog):
+def test_database_unavailable(integration_client, isolated_database, identity, application_logs):
     _, token = identity
 
     def refuse_connection(dialect, record, args, kwargs):
@@ -155,9 +159,9 @@ def test_database_unavailable(integration_client, isolated_database, identity, c
     finally:
         event.remove(isolated_database, "do_connect", refuse_connection)
     assert registry(integration_client) == {}
-    assert "WebSocket database operation failed" in caplog.text
-    assert token not in caplog.text
-    assert "private connection details" not in caplog.text
+    assert "database_operation_failed" in application_logs.stream.getvalue()
+    assert token not in application_logs.stream.getvalue()
+    assert "private connection details" not in application_logs.stream.getvalue()
 
 
 def test_lookup_deadline(monkeypatch, auth_settings):
@@ -189,6 +193,8 @@ def test_shutdown_closes_authenticated_and_pending_connections(integration_clien
             assert registry(client) == {}
             assert not app.state.websocket_manager.handlers
             assert not app.state.websocket_manager.watchers
+            assert ws_active._value.get() == 0
+            assert ws_subscriptions._value.get() == 0
 
 
 @pytest.mark.parametrize("overflow", [True, False])
@@ -303,6 +309,10 @@ def test_live_replay_reconnect_and_idempotency(integration_client, identity, mon
     client = integration_client
     _, token = identity
     conversation = create_conversation(client, token)
+    committed = messages_committed._value.get()
+    duplicates = message_duplicates._value.get()
+    delivered = message_delivery.labels("websocket")._value.get()
+    replayed = message_replay._value.get()
     payload = {"client_message_id": str(uuid4()), "content": "first"}
     with client.websocket_connect("/api/ws") as socket:
         auth_frame(socket, token)
@@ -327,6 +337,10 @@ def test_live_replay_reconnect_and_idempotency(integration_client, identity, mon
         assert_message(socket, third, "3")
         assert_caught_up(socket, conversation, "3")
     assert not app.state.websocket_manager.watchers
+    assert messages_committed._value.get() == committed + 3
+    assert message_duplicates._value.get() == duplicates + 1
+    assert message_delivery.labels("websocket")._value.get() == delivered + 4
+    assert message_replay._value.get() == replayed + 2
 
 
 def test_concurrent_commit_during_replay_and_missed_wake(integration_client, identity, monkeypatch):
@@ -395,18 +409,24 @@ def test_rollback_and_multiple_subscriptions(integration_client, identity, monke
             assert_caught_up(socket, first, "0")
         subscribe(one, second)
         assert_caught_up(one, second, "0")
+        assert ws_active._value.get() == 2
+        assert ws_subscriptions._value.get() == 3
+        baseline = messages_committed._value.get()
         event.listen(Session, "before_commit", fail_commit)
         try:
             assert post_message(client, token, first).status_code == 500
         finally:
             event.remove(Session, "before_commit", fail_commit)
         assert not notifications
+        assert messages_committed._value.get() == baseline
         committed = post_message(client, token, first)
         assert_message(one, committed, "1")
         assert_message(two, committed, "1")
         assert_message(one, post_message(client, token, second), "1")
         assert notifications == [first, second]
     assert not manager.watchers
+    assert ws_active._value.get() == 0
+    assert ws_subscriptions._value.get() == 0
 
 
 def test_delivery_database_unavailable(integration_client, identity, isolated_database, monkeypatch):
@@ -431,3 +451,5 @@ def test_delivery_database_unavailable(integration_client, identity, isolated_da
         finally:
             event.remove(isolated_database, "do_connect", refuse_connection)
     assert not manager.watchers
+    assert ws_active._value.get() == 0
+    assert ws_subscriptions._value.get() == 0

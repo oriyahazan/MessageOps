@@ -8,19 +8,23 @@ from time import time
 from uuid import UUID
 
 from fastapi import APIRouter, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from psycopg.errors import QueryCanceled
 from fastapi.concurrency import run_in_threadpool
+from psycopg.errors import QueryCanceled
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.config import WebSocketSettings
-from app.database import get_engine, is_database_unavailable
+from app.database import get_engine, is_database_unavailable, record_database_failure
 from app.delivery import read_batch
+from app.observability import (
+    configure_logging, delivery_failures, log_event, message_delivery, message_replay,
+    ws_active, ws_auth_failures, ws_connections, ws_disconnections,
+    ws_subscription_failures, ws_subscriptions,
+)
 from app.security import decode_access_token, require_user
 
 router = APIRouter()
-logger = logging.getLogger(__name__)
 
 POLICY_VIOLATION = 1008
 TRY_AGAIN_LATER = 1013
@@ -29,6 +33,10 @@ INTERNAL_ERROR = 1011
 
 
 class PolicyViolation(Exception):
+    pass
+
+
+class SubscriptionRejected(PolicyViolation):
     pass
 
 
@@ -43,37 +51,54 @@ class Connection:
         self.settings = settings
         self.subscriptions: dict[UUID, tuple[str, asyncio.Task[None]]] = {}
         self.send_timeout = settings.ws_send_timeout_seconds
-        self.outbound: asyncio.Queue[dict] = asyncio.Queue(
+        self.outbound: asyncio.Queue[tuple[dict, bool]] = asyncio.Queue(
             maxsize=settings.ws_outbound_queue_size
         )
         self.overloaded = asyncio.Event()
+        self.close_reason = "peer"
+        self.peer_close_code: int | None = None
 
     def enqueue(self, message: dict) -> None:
         if self.overloaded.is_set():
             return
         try:
-            self.outbound.put_nowait(message)
+            self.outbound.put_nowait((message, False))
         except asyncio.QueueFull:
+            self.close_reason = "slow_client"
             self.overloaded.set()
 
     async def write(self) -> int:
         try:
             while True:
-                message = await self.outbound.get()
+                message, replay = await self.outbound.get()
                 remaining = self.expires_at - time()
                 if remaining <= 0:
                     return POLICY_VIOLATION
                 async with asyncio.timeout(min(remaining, self.send_timeout)):
-                    await self.websocket.send_json(message)
+                    try:
+                        await self.websocket.send_json(message)
+                    except Exception:
+                        if message["type"] in {"message", "caught_up"}:
+                            delivery_failures.labels("websocket").inc()
+                        raise
+                if message["type"] == "message":
+                    message_delivery.labels("websocket").inc()
+                    if replay:
+                        message_replay.inc()
         except TimeoutError:
-            return POLICY_VIOLATION if time() >= self.expires_at else TRY_AGAIN_LATER
+            if time() >= self.expires_at:
+                return POLICY_VIOLATION
+            self.close_reason = "slow_client"
+            return TRY_AGAIN_LATER
 
-    async def deliver(self, frame: dict) -> None:
+    async def deliver(self, frame: dict, *, replay: bool = False) -> None:
         # Backpressure lets a healthy writer drain a replay batch through a small queue.
         try:
             async with asyncio.timeout(self.send_timeout):
-                await self.outbound.put(frame)
+                await self.outbound.put((frame, replay))
         except TimeoutError:
+            delivery_failures.labels("websocket").inc()
+            self.close_reason = "slow_client"
             self.overloaded.set()
 
     async def read(
@@ -82,27 +107,30 @@ class Connection:
         while True:
             try:
                 frame = await receive_frame(self.websocket, self.settings.ws_max_frame_bytes)
-            except WebSocketDisconnect:
+            except WebSocketDisconnect as error:
+                self.peer_close_code = error.code
                 return
             if frame.get("type") != "subscribe":
-                raise PolicyViolation
+                raise SubscriptionRejected
             try:
                 conversation_id = UUID(frame["conversation_id"])
             except (KeyError, ValueError, TypeError, AttributeError):
-                raise PolicyViolation from None
+                raise SubscriptionRejected from None
             checkpoint = frame.get("after")
             if (
                 not isinstance(checkpoint, str)
                 or not re.fullmatch(r"0|[1-9][0-9]{0,18}", checkpoint)
                 or int(checkpoint) > 2**63 - 1
             ):
-                raise PolicyViolation
+                raise SubscriptionRejected
             existing = self.subscriptions.get(conversation_id)
             if existing is not None:
                 if checkpoint != existing[0]:
-                    raise PolicyViolation
+                    raise SubscriptionRejected
                 continue
             if len(self.subscriptions) >= self.settings.ws_max_subscriptions:
+                record_subscription_failure("subscription_limit")
+                self.close_reason = "subscription_limit"
                 self.overloaded.set()
                 return
             wake = asyncio.Event()
@@ -118,6 +146,7 @@ class Connection:
         manager.watchers.setdefault(conversation_id, set()).add(wake)
         replay_head = None
         caught_up = False
+        subscribed = False
         try:
             while True:
                 # A commit during a read or enqueue leaves the event set for the next read.
@@ -127,7 +156,10 @@ class Connection:
                     None if caught_up else replay_head, self.settings.ws_replay_batch_size,
                 )
                 if head is None or after > head:
-                    raise PolicyViolation
+                    raise SubscriptionRejected
+                if not subscribed:
+                    ws_subscriptions.inc()
+                    subscribed = True
                 if replay_head is None:
                     replay_head = head
                 for position, message in rows:
@@ -135,7 +167,7 @@ class Connection:
                         raise RuntimeError("Missing rows before committed conversation head")
                     await self.deliver({
                         "type": "message", "position": str(position), "message": message,
-                    })
+                    }, replay=not caught_up)
                     if self.overloaded.is_set():
                         return
                     after = position
@@ -160,9 +192,19 @@ class Connection:
                 except TimeoutError:
                     pass
         except Exception as error:
+            if not isinstance(error, SubscriptionRejected):
+                if not subscribed:
+                    record_subscription_failure("backend")
+                delivery_failures.labels("websocket").inc()
+                log_event(
+                    "message_delivery_failed" if caught_up else "message_replay_failed",
+                    logging.WARNING,
+                )
             if not failed.done():
                 failed.set_result(error)
         finally:
+            if subscribed:
+                ws_subscriptions.dec()
             watchers = manager.watchers[conversation_id]
             watchers.remove(wake)
             if not watchers:
@@ -242,12 +284,15 @@ class ConnectionManager:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    configure_logging()
     manager = ConnectionManager(WebSocketSettings())
     app.state.websocket_manager = manager
+    log_event("application_started")
     try:
         yield
     finally:
         await manager.shutdown()
+        log_event("application_stopped")
 
 
 async def receive_frame(websocket: WebSocket, max_bytes: int) -> dict:
@@ -317,14 +362,40 @@ async def close_socket(websocket: WebSocket, code: int, timeout: float) -> None:
 async def serve_connection(
     websocket: WebSocket, manager: ConnectionManager
 ) -> int | None:
-    user_id, expires_at = await authenticate(websocket, manager.settings)
+    try:
+        user_id, expires_at = await authenticate(websocket, manager.settings)
+    except (PolicyViolation, TimeoutError, HTTPException, SQLAlchemyError, DatabaseLookupTimeout):
+        ws_auth_failures.inc()
+        log_event("websocket_authentication_failed", logging.WARNING)
+        raise
+    log_event("websocket_authenticated")
     connection = Connection(websocket, expires_at, manager.settings)
     manager.register(user_id, connection)
+    ws_active.inc()
+    ws_connections.inc()
+    log_event("websocket_connected")
     try:
         connection.enqueue({"type": "auth_ok"})
         return await connection.run(manager, user_id)
     finally:
+        websocket.state.close_reason = connection.close_reason
+        websocket.state.peer_close_code = connection.peer_close_code
         manager.unregister(user_id, connection)
+        ws_active.dec()
+
+
+def record_subscription_failure(reason: str = "policy") -> None:
+    ws_subscription_failures.inc()
+    log_event("websocket_subscription_failed", logging.WARNING, reason=reason)
+
+
+def record_disconnect(reason: str, close_code: int | None) -> None:
+    ws_disconnections.labels(reason).inc()
+    log_event(
+        "websocket_disconnected",
+        logging.WARNING if reason in {"slow_client", "internal"} else logging.INFO,
+        reason=reason, close_code=close_code,
+    )
 
 
 @router.websocket("/api/ws")
@@ -341,9 +412,11 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     )
     if has_query or not allowed_origin:
         await close_socket(websocket, POLICY_VIOLATION, settings.ws_send_timeout_seconds)
+        record_disconnect("policy", POLICY_VIOLATION)
         return
     if manager.stopping or len(manager.handlers) >= settings.ws_max_connections:
         await close_socket(websocket, TRY_AGAIN_LATER, settings.ws_send_timeout_seconds)
+        record_disconnect("shutdown" if manager.stopping else "capacity", TRY_AGAIN_LATER)
         return
 
     # Own the protocol task so shutdown leaves the server's ASGI task free to close.
@@ -351,33 +424,49 @@ async def websocket_endpoint(websocket: WebSocket) -> None:
     finished = asyncio.Event()
     manager.handlers[handler] = finished
     close_code = INTERNAL_ERROR
+    reason = "internal"
     try:
         close_code = await handler
+        reason = websocket.state.close_reason
+        if close_code == POLICY_VIOLATION:
+            reason = "expired"
+    except SubscriptionRejected:
+        record_subscription_failure()
+        close_code, reason = POLICY_VIOLATION, "policy"
     except (PolicyViolation, TimeoutError):
-        close_code = POLICY_VIOLATION
+        close_code, reason = POLICY_VIOLATION, "policy"
     except DatabaseLookupTimeout:
-        close_code = TRY_AGAIN_LATER
+        record_database_failure(None)
+        close_code, reason = TRY_AGAIN_LATER, "database"
     except HTTPException as error:
-        close_code = TRY_AGAIN_LATER if error.status_code == 503 else POLICY_VIOLATION
+        if error.status_code == 503:
+            close_code, reason = TRY_AGAIN_LATER, "internal"
+        else:
+            close_code, reason = POLICY_VIOLATION, "policy"
     except SQLAlchemyError as error:
         retryable = is_database_unavailable(error) or (
             isinstance(error, DBAPIError) and isinstance(error.orig, QueryCanceled)
         )
+        record_database_failure(error)
         close_code = TRY_AGAIN_LATER if retryable else INTERNAL_ERROR
-        logger.log(
-            logging.WARNING if close_code == TRY_AGAIN_LATER else logging.ERROR,
-            "WebSocket database operation failed",
-        )
-    except (OSError, WebSocketDisconnect):
-        close_code = None
+        reason = "database"
+    except WebSocketDisconnect as error:
+        websocket.state.peer_close_code = error.code
+        close_code, reason = None, "peer"
+    except OSError:
+        close_code, reason = None, "peer"
     except asyncio.CancelledError:
-        close_code = GOING_AWAY
+        close_code, reason = GOING_AWAY, "shutdown"
         if not manager.stopping:
             raise
+    except Exception:
+        log_event("unexpected_websocket_error", logging.ERROR)
     finally:
         try:
             if close_code is not None:
                 await close_socket(websocket, close_code, settings.ws_send_timeout_seconds)
         finally:
+            observed_code = getattr(websocket.state, "peer_close_code", None)
+            record_disconnect(reason, close_code if close_code is not None else observed_code)
             del manager.handlers[handler]
             finished.set()
