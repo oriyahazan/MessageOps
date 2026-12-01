@@ -2,6 +2,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from threading import Barrier
+from time import monotonic, sleep
 from uuid import UUID, uuid4
 
 import pytest
@@ -69,25 +70,25 @@ def test_reject_self_and_missing_user(integration_client, people):
     assert create_conversation(integration_client, alice, (str(uuid4()), {})).status_code == 404
 
 
-def race_inserts(engine, table, requests):
+def race_statements(engine, matches, requests):
     barrier = Barrier(2, timeout=10)
 
     def before_insert(connection, cursor, statement, parameters, context, executemany):
-        if statement.startswith(f"INSERT INTO {table} "):
+        if matches(statement):
             barrier.wait()
 
     event.listen(engine, "before_cursor_execute", before_insert)
     try:
         with ThreadPoolExecutor(max_workers=2) as executor:
             futures = [executor.submit(request) for request in requests]
-            return [future.result() for future in futures]
+            return [future.result(timeout=15) for future in futures]
     finally:
         event.remove(engine, "before_cursor_execute", before_insert)
 
 
 def test_concurrent_conversation_creation(integration_client, isolated_database, people):
     alice, bob, _ = people
-    responses = race_inserts(isolated_database, "conversations", [
+    responses = race_statements(isolated_database, lambda sql: sql.startswith("INSERT INTO conversations "), [
         lambda: create_conversation(integration_client, alice, bob),
         lambda: create_conversation(integration_client, bob, alice),
     ])
@@ -131,7 +132,7 @@ def test_concurrent_message_submission(
     headers = people[0][1]
     request = {"client_message_id": str(uuid4()), "content": "First"}
     other = request | {"content": "Second"} if different_content else request
-    responses = race_inserts(isolated_database, "messages", [
+    responses = race_statements(isolated_database, lambda sql: "FOR UPDATE" in sql, [
         lambda: integration_client.post(message_path, headers=headers, json=request),
         lambda: integration_client.post(message_path, headers=headers, json=other),
     ])
@@ -142,6 +143,109 @@ def test_concurrent_message_submission(
     if not different_content:
         assert responses[0].json() == responses[1].json()
     assert integration_client.get(message_path, headers=headers).json()["items"] == [winner]
+    assert message_positions(isolated_database, message_path) == (1, [1])
+
+
+def message_positions(engine, path):
+    conversation_id = UUID(path.split("/")[-2])
+    with Session(engine) as session:
+        head = session.get(Conversation, conversation_id).last_message_position
+        positions = session.scalars(
+            select(Message.position).where(Message.conversation_id == conversation_id)
+            .order_by(Message.position)
+        ).all()
+        return head, positions
+
+
+def test_sequential_message_positions(integration_client, isolated_database, message_path, people):
+    for position in range(1, 4):
+        payload = {"client_message_id": str(uuid4()), "content": f"Message {position}"}
+        response = integration_client.post(message_path, headers=people[0][1], json=payload)
+        assert response.status_code == 201
+        assert "position" not in response.json()
+        assert message_positions(isolated_database, message_path) == (
+            position, list(range(1, position + 1)),
+        )
+
+
+def test_message_positions_follow_commit_order(
+    integration_client, isolated_database, message_path, people,
+):
+    alice, bob, carol = people
+    other = create_conversation(integration_client, alice, carol)
+    assert other.status_code == 201
+    other_path = f"{CONVERSATIONS}/{other.json()['id']}/messages"
+    first_payload = {"client_message_id": str(uuid4()), "content": "First"}
+    first_flushed = Barrier(2, timeout=10)
+    release_first = Barrier(2, timeout=20)
+    second_lock = Barrier(2, timeout=10)
+    backend_pids = {}
+
+    def hold_first_commit(session):
+        message = next(
+            (row for row in session.identity_map.values() if isinstance(row, Message)), None,
+        )
+        if message is None or str(message.client_message_id) != first_payload["client_message_id"]:
+            return
+        session.flush()
+        backend_pids["first"] = session.connection().connection.driver_connection.info.backend_pid
+        first_flushed.wait()
+        release_first.wait()
+
+    def observe_second_lock(connection, cursor, statement, parameters, context, executemany):
+        if "FOR UPDATE" in statement and "second" not in backend_pids:
+            backend_pids["second"] = connection.connection.driver_connection.info.backend_pid
+            second_lock.wait()
+
+    def post(path, person, payload=None):
+        return integration_client.post(path, headers=person[1], json=payload or {
+            "client_message_id": str(uuid4()), "content": "Concurrent",
+        })
+
+    event.listen(Session, "before_commit", hold_first_commit)
+    try:
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            first = executor.submit(post, message_path, alice, first_payload)
+            released = False
+            try:
+                first_flushed.wait()
+                with isolated_database.connect() as observer:
+                    event.listen(isolated_database, "before_cursor_execute", observe_second_lock)
+                    try:
+                        second = executor.submit(post, message_path, bob)
+                        second_lock.wait()
+                        deadline = monotonic() + 5
+                        while backend_pids["first"] not in observer.scalar(
+                            text("SELECT pg_blocking_pids(:pid)"), {"pid": backend_pids["second"]},
+                        ):
+                            assert monotonic() < deadline, "Second writer never blocked on the first"
+                            sleep(0.01)
+                    finally:
+                        event.remove(isolated_database, "before_cursor_execute", observe_second_lock)
+
+                # A different conversation can commit while both first-conversation
+                # requests are still outstanding.
+                assert executor.submit(post, other_path, alice).result(timeout=5).status_code == 201
+                assert message_positions(isolated_database, other_path) == (1, [1])
+                assert not second.done()
+                assert message_positions(isolated_database, message_path) == (0, [])
+                release_first.wait()
+                released = True
+            finally:
+                if not released:
+                    release_first.abort()
+
+            results = [first.result(timeout=10), second.result(timeout=10)]
+    finally:
+        event.remove(Session, "before_commit", hold_first_commit)
+
+    assert [response.status_code for response in results] == [201, 201]
+    with Session(isolated_database) as session:
+        positions = [
+            session.get(Message, UUID(response.json()["id"])).position for response in results
+        ]
+        assert positions == [1, 2]
+    assert message_positions(isolated_database, message_path) == (2, [1, 2])
 
 
 def test_pagination_with_tied_timestamps(
@@ -150,13 +254,14 @@ def test_pagination_with_tied_timestamps(
     conversation_id = UUID(message_path.split("/")[-2])
     headers = people[0][1]
     with Session(isolated_database) as session, session.begin():
+        session.get(Conversation, conversation_id).last_message_position = 3
         messages = [
             Message(
                 id=uuid4(), conversation_id=conversation_id, sender_id=UUID(people[0][0]),
                 client_message_id=uuid4(), content="Same timestamp",
-                created_at=datetime(2026, 1, 1, tzinfo=timezone.utc),
+                created_at=datetime(2026, 1, 1, tzinfo=timezone.utc), position=position,
             )
-            for _ in range(3)
+            for position in range(1, 4)
         ]
         session.add_all(messages)
         expected = sorted((str(message.id) for message in messages), reverse=True)
@@ -225,13 +330,14 @@ def test_access_controls(integration_client, message_path, people):
     [(True, 503, "Database unavailable"), (False, 500, "Internal server error")],
 )
 def test_message_commit_failure_rolls_back(
-    integration_client, message_path, people, unavailable, status_code, detail,
+    integration_client, isolated_database, message_path, people, unavailable, status_code, detail,
 ):
     headers = people[0][1]
     request = {"client_message_id": str(uuid4()), "content": "Retry me"}
 
     def fail_commit(session):
-        # The INSERT has already executed in the current transaction.
+        # Exercise rollback after both the insert and counter update reach PostgreSQL.
+        session.flush()
         if unavailable:
             raise OperationalError(None, None, AdminShutdown("private database error"))
         # PostgreSQL aborts the transaction on a non-availability error.
@@ -246,4 +352,6 @@ def test_message_commit_failure_rolls_back(
     assert failure.status_code == status_code
     assert failure.json() == {"detail": detail}
     assert integration_client.get(message_path, headers=headers).json()["items"] == []
+    assert message_positions(isolated_database, message_path) == (0, [])
     assert integration_client.post(message_path, headers=headers, json=request).status_code == 201
+    assert message_positions(isolated_database, message_path) == (1, [1])

@@ -79,6 +79,10 @@ def send_message(
     request: MessageCreate, conversation: MemberConversation, current_user: CurrentUser,
     session: DatabaseSession, response: Response,
 ):
+    # The membership check loaded this row before locking it. Refresh the
+    # identity-map entry so a waiting writer sees the latest committed counter.
+    session.refresh(conversation, ["last_message_position"], with_for_update=True)
+    position = conversation.last_message_position + 1
     key = {
         "conversation_id": conversation.id,
         "sender_id": current_user.id,
@@ -86,7 +90,7 @@ def send_message(
     }
     statement = (
         insert(Message)
-        .values(**key, content=request.content)
+        .values(**key, content=request.content, position=position)
         .on_conflict_do_nothing(constraint="uq_messages_client_id")
         .returning(Message)
     )
@@ -96,6 +100,8 @@ def send_message(
         if message.content != request.content:
             raise HTTPException(409, "Client message ID was already used with different content")
         response.status_code = 200
+    else:
+        conversation.last_message_position = position
 
     session.commit()
 

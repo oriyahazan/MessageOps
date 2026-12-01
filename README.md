@@ -201,6 +201,26 @@ docker compose --env-file .env.example config --quiet
 
 The integration fixture requires a database name beginning with `messageops_test_` distinct from the configured application database. It applies migrations there and uses randomly named test users so reruns can reuse the test database. Test rows remain in that database. Running pytest without `MESSAGEOPS_TEST_DATABASE` runs the tests that can operate without PostgreSQL and skips the integration cases. Offline SQL generation uses the database settings and works with PostgreSQL stopped.
 
+### Migrating to durable message positions (revision 0004)
+
+Stop the API and any other message writers before upgrading. Keep PostgreSQL
+running. Keep writers paused until the migration finishes and the upgraded
+application is ready to start. The backfill updates existing message rows and
+builds a unique index, so allow a maintenance window for larger databases.
+
+```bash
+python -m alembic upgrade head
+python -m alembic current
+python -m alembic check
+```
+
+Run these commands with the intended local database settings. The current
+revision should be `0004 (head)`, and the schema check should report no new
+upgrade operations. Existing messages receive positions in `(created_at, id)`
+order within each conversation. New messages receive positions in transaction
+order within their conversation. REST message responses and history pagination
+keep their existing format and ordering.
+
 ### Database outage and recovery
 
 Database-dependent API requests return HTTP 503 with `{"detail":"Database unavailable"}` for connection and availability failures. Readiness returns HTTP 503 with `{"status":"not_ready"}` and liveness remains HTTP 200. Other unhandled SQLAlchemy errors return a generic HTTP 500. The pool checks connections at checkout with `pool_pre_ping`. Waiting for a pooled connection and establishing a new PostgreSQL connection each have a three-second timeout. Requests can use the database again after it returns. The application does not replay failed writes.
