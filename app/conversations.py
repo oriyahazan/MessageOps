@@ -29,6 +29,10 @@ class ConversationView(BaseModel):
     created_at: datetime
 
 
+class ConversationSyncView(ConversationView):
+    position: str
+
+
 def membership(user_id: UUID):
     return or_(Conversation.user_one_id == user_id, Conversation.user_two_id == user_id)
 
@@ -56,6 +60,17 @@ def list_conversations(session: DatabaseSession, current_user: CurrentUser):
             Conversation.created_at.desc(), Conversation.id.desc()
         )
     ).all()
+
+
+@router.get("/sync", response_model=list[ConversationSyncView])
+def list_conversation_heads(session: DatabaseSession, current_user: CurrentUser):
+    return [
+        ConversationSyncView(
+            **ConversationView.model_validate(row).model_dump(),
+            position=str(row.last_message_position),
+        )
+        for row in list_conversations(session, current_user)
+    ]
 
 
 @router.post(

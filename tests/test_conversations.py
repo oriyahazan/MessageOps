@@ -355,3 +355,42 @@ def test_message_commit_failure_rolls_back(
     assert message_positions(isolated_database, message_path) == (0, [])
     assert integration_client.post(message_path, headers=headers, json=request).status_code == 201
     assert message_positions(isolated_database, message_path) == (1, [1])
+
+
+def test_delivery_snapshot_and_resume(integration_client, people, message_path):
+    client = integration_client
+    alice, bob, carol = people
+    delivery = message_path.removesuffix("/messages") + "/delivery"
+    conversation_id = message_path.split("/")[-2]
+
+    def heads(person):
+        response = client.get(f"{CONVERSATIONS}/sync", headers=person[1])
+        assert response.status_code == 200
+        return {item["id"]: item["position"] for item in response.json()}
+
+    assert heads(alice) == {conversation_id: "0"}
+    saved = []
+    for sender in (alice, bob):
+        response = client.post(message_path, headers=sender[1], json={
+            "client_message_id": str(uuid4()), "content": "A message",
+        })
+        assert response.status_code == 201
+        saved.append(response.json())
+
+    assert heads(bob) == {conversation_id: "2"}
+    assert heads(carol) == {}
+    assert client.get(delivery, params={"after": "0"}).status_code == 401
+    assert client.get(delivery, headers=carol[1], params={"after": "0"}).status_code == 404
+    for invalid in ("01", "1\n", "3", "9223372036854775808"):
+        assert client.get(delivery, headers=alice[1], params={"after": invalid}).status_code == 422
+
+    for after in range(3):
+        response = client.get(delivery, headers=alice[1], params={"after": str(after)})
+        assert response.status_code == 200
+        assert response.json() == {
+            "position": "2",
+            "items": [
+                {"type": "message", "position": str(index + 1), "message": saved[index]}
+                for index in range(after, 2)
+            ],
+        }

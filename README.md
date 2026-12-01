@@ -1,6 +1,6 @@
 # MessageOps
 
-MessageOps is a single-instance messaging system in development. Phase 2.3 adds private one-to-one conversations and persistent messages to the FastAPI application.
+MessageOps is a single-instance workplace messaging system. Open the Phase 2.5.1 workspace at `http://127.0.0.1:8000/app` after starting FastAPI.
 
 ## Local setup in WSL
 
@@ -55,6 +55,25 @@ python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000 \
 ```
 
 Migration `0002` adds the users table after the `0001` baseline. Migration `0003` adds conversations and messages while preserving existing users. The readiness probe checks connectivity with `SELECT 1`.
+
+## Messaging workspace
+
+FastAPI serves the HTML, CSS, and JavaScript at `/app`. Sign in or create an account, then use the People directory to open a direct conversation. The browser uses one authenticated WebSocket for the workspace and checks for new conversations every 15 seconds while online. It subscribes up to `WS_MAX_SUBSCRIPTIONS`, which FastAPI passes to the app shell. Extra conversations use bounded REST polling. When the socket is full, opening an extra conversation prioritizes its next poll and gives it the first slot on reconnect. The protocol keeps subscriptions for the life of the connection.
+
+The JWT, drafts, pending sends, unread counts, and applied recovery checkpoints live in the current tab's memory. Logout and reload clear that state. A new sign-in snapshots the committed positions of existing conversations, so their initial history carries no unread counts. Incoming messages committed after that snapshot also count when recovered after a disconnect. An open chat clears its unread badge when the tab is visible and the reader reaches the latest messages. A retry of a failed send in the same session reuses its original client message ID. **Sent** means PostgreSQL has accepted the message. Keep the page origin in `WS_ALLOWED_ORIGINS`, and forward WebSocket upgrades through the same reverse proxy origin when serving over HTTPS.
+
+To exercise the frontend with disposable accounts, point the migration and FastAPI commands at a separate PostgreSQL database. For example, with the local Compose PostgreSQL service running:
+
+```bash
+docker compose exec -T postgres sh -c 'createdb -U "$POSTGRES_USER" messageops_test_frontend'
+POSTGRES_DB=messageops_test_frontend python -m alembic upgrade head
+POSTGRES_DB=messageops_test_frontend python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 \
+  --ws websockets --ws-max-size 16384 --ws-max-queue 4 --ws-per-message-deflate false
+```
+
+Run the dependency-free frontend tests with `node --test tests/*.test.mjs`. Node is optional and only used for these tests.
+
+## Service checks
 
 ```bash
 curl -i http://127.0.0.1:8000/
@@ -229,16 +248,19 @@ the worker. Wake-ups coalesce per subscription, and periodic PostgreSQL reads
 cover missed wake-ups. Active subscriptions each generate idle polling load.
 A retryable database failure closes the socket with `1013`.
 
-Recovery is at least once when clients reconnect and resume from their last
-durably applied checkpoint. The future frontend must persist a checkpoint per
-user and conversation, deduplicate by message ID, and advance the checkpoint
-only after successfully applying every contiguous message through that
-position. If the application crashes after applying a message but before
-saving the checkpoint, it may receive that message again. Treat `caught_up`
-as a replay boundary and continue consuming live frames. After a retryable
-close, reconnect with backoff, authenticate with a valid token, and resubscribe
-using the persisted checkpoints. Obtain a fresh token when the prior token
-expires.
+Recovery is at least once. The workspace keeps a separate in-memory checkpoint
+for each conversation, deduplicates messages by server ID, and advances each
+checkpoint after applying its next contiguous message. It validates the
+`caught_up` position, then continues consuming live frames. After a retryable
+close, it reconnects with backoff, authenticates, and resubscribes from the
+applied checkpoints. An expired session requires signing in again.
+
+The workspace uses two authenticated REST reads for background delivery.
+`GET /api/conversations/sync` lists the user's conversations with their
+committed positions for discovery and the initial unread baseline.
+`GET /api/conversations/{id}/delivery?after=0` returns the committed head
+and up to 100 message frames in ascending position order for overflow
+conversations. Both responses encode positions as decimal strings.
 
 ### Manual verification on an isolated database
 

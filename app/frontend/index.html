@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#243247">
+  <meta name="messageops-ws-max-subscriptions" content="__WS_MAX_SUBSCRIPTIONS__">
+  <title>MessageOps</title>
+  <link rel="stylesheet" href="/assets/messageops/style.css">
+  <script type="module" src="/assets/messageops/workspace.mjs"></script>
+</head>
+<body>
+  <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="brand-icon" viewBox="0 0 24 24"><path d="M4 5h16v11H9l-5 4V5Z"/><path d="m8 12 2-3 2 3 2-3 2 3"/></symbol>
+    <symbol id="messages-icon" viewBox="0 0 24 24"><path d="M4 5h16v12H9l-5 3V5Z"/><path d="M8 9h8m-8 4h5"/></symbol>
+    <symbol id="people-icon" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3"/><path d="M3 20v-2a6 6 0 0 1 12 0v2m1-15a3 3 0 0 1 0 6m2 3a5 5 0 0 1 3 4v2"/></symbol>
+    <symbol id="logout-icon" viewBox="0 0 24 24"><path d="M10 4H4v16h6m-1-8h11m-4-4 4 4-4 4"/></symbol>
+    <symbol id="plus-icon" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="search-icon" viewBox="0 0 24 24"><circle cx="10" cy="10" r="5"/><path d="m14 14 5 5"/></symbol>
+    <symbol id="send-icon" viewBox="0 0 24 24"><path d="m4 4 16 8-16 8 3-8-3-8Zm3 8h13"/></symbol>
+  </svg>
+
+  <main id="auth" class="auth">
+    <section class="intro" aria-label="MessageOps">
+      <div class="wordmark"><span class="mark"><svg><use href="#brand-icon"/></svg></span> MessageOps</div>
+      <p>Better conversations.<br>Better teamwork.</p>
+    </section>
+    <section class="auth-panel" aria-labelledby="auth-title">
+      <form id="credentials">
+        <h1 id="auth-title">Sign in</h1>
+        <p id="auth-description">Open your messaging workspace.</p>
+        <label for="username">Username</label>
+        <input id="username" name="username" autocomplete="username" required minlength="3" maxlength="32" pattern="[A-Za-z0-9_]+" aria-describedby="username-help">
+        <small id="username-help">3–32 letters, numbers, or underscores.</small>
+        <label for="password">Password</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" required minlength="1" maxlength="128" aria-describedby="password-help">
+        <small id="password-help" hidden>Use at least 12 characters.</small>
+        <p id="auth-notice" role="status"></p>
+        <button id="auth-submit" class="primary" type="submit">Sign in</button>
+        <div class="auth-switch"><span id="auth-prompt">New to MessageOps?</span> <button id="toggle-auth" type="button" class="text-button">Create an account</button></div>
+      </form>
+    </section>
+  </main>
+
+  <div id="workspace" class="workspace" hidden>
+    <nav class="rail" aria-label="Workspace">
+      <span class="mark" aria-label="MessageOps"><svg><use href="#brand-icon"/></svg></span>
+      <button id="nav-messages" class="rail-button" aria-label="Messages" title="Messages"><svg><use href="#messages-icon"/></svg></button>
+      <button id="nav-people" class="rail-button" aria-label="People directory" title="People directory"><svg><use href="#people-icon"/></svg></button>
+      <span id="self-avatar" class="avatar"></span>
+      <button id="logout" class="rail-button" aria-label="Sign out" title="Sign out"><svg><use href="#logout-icon"/></svg></button>
+    </nav>
+    <aside id="sidebar" class="sidebar" aria-label="Conversations">
+      <div class="sidebar-top">
+        <h1>MessageOps</h1>
+        <button id="find" class="search-trigger"><svg><use href="#search-icon"/></svg> Find a colleague</button>
+      </div>
+      <div class="list-heading"><h2>Conversations</h2><button id="new-chat" class="icon-button" aria-label="New conversation" title="New conversation"><svg><use href="#plus-icon"/></svg></button></div>
+      <div id="conversation-list"></div>
+    </aside>
+    <main id="content">
+      <section id="welcome" class="empty" aria-labelledby="welcome-title">
+        <span class="empty-icon"><svg><use href="#messages-icon"/></svg></span>
+        <h2 id="welcome-title">Your conversations</h2>
+        <p>Select a conversation or find a colleague to get started.</p>
+        <button id="welcome-people" class="primary">Find a colleague</button>
+      </section>
+      <section id="directory" class="directory" aria-labelledby="directory-title" hidden>
+        <header><h2 id="directory-title">People directory</h2><p>Find a colleague to start a direct conversation.</p></header>
+        <form id="people-search">
+          <label for="query">Username</label>
+          <div class="search-field"><input id="query" type="search" placeholder="Search by username" maxlength="32" pattern="[A-Za-z0-9_]*"><button class="primary">Search</button></div>
+        </form>
+        <p id="people-status" role="status"></p>
+        <div id="people-results"></div>
+        <button id="more-people" class="secondary" hidden>Load more people</button>
+      </section>
+      <section id="chat" class="chat" aria-labelledby="participant" hidden>
+        <header class="chat-header">
+          <button id="back" class="secondary">Conversations</button>
+          <span id="participant-avatar"></span>
+          <div class="participant-details"><h2 id="participant"></h2><p>Direct conversation</p></div>
+          <span id="connection" role="status"></span>
+        </header>
+        <div id="history" class="history" tabindex="0" aria-label="Message history">
+          <button id="older" class="secondary" hidden>Load older messages</button>
+          <p id="history-status" role="status"></p>
+          <div id="messages"></div>
+        </div>
+        <div class="composer-area">
+          <button id="latest" class="secondary" hidden>Jump to latest</button>
+          <form id="composer">
+            <label for="draft" class="sr-only">Message</label>
+            <textarea id="draft" rows="2" maxlength="4000" placeholder="Write a message" required aria-describedby="composer-help"></textarea>
+            <button id="send" class="primary" aria-label="Send message"><svg><use href="#send-icon"/></svg><span>Send</span></button>
+          </form>
+          <p id="composer-help">Enter to send · Shift+Enter for a new line</p>
+          <p id="message-announcement" class="sr-only" role="status"></p>
+        </div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

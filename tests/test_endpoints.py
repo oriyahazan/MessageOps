@@ -53,3 +53,19 @@ def test_readiness_when_database_is_unavailable(client, engine, failure_stage):
     response = client.get("/health/ready")
     assert response.status_code == 503
     assert response.json() == {"status": "not_ready"}
+
+
+def test_frontend_shell_and_modules(monkeypatch):
+    monkeypatch.setenv("WS_MAX_SUBSCRIPTIONS", "3")
+    with TestClient(app) as client:
+        response = client.get("/app")
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-store"
+        assert "frame-ancestors 'none'" in response.headers["content-security-policy"]
+        assert "<title>MessageOps</title>" in response.text
+        assert '<meta name="messageops-ws-max-subscriptions" content="3">' in response.text
+
+        for filename in ("style.css", "workspace.mjs", "live.mjs", "recovery.mjs"):
+            asset = client.get(f"/assets/messageops/{filename}")
+            assert asset.status_code == 200
+            assert "text/html" not in asset.headers["content-type"]
