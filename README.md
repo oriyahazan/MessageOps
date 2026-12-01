@@ -30,6 +30,12 @@ Keep the key private and use a different key for each environment. Restart the a
 | `POSTGRES_PORT` | `5432` | Published host port used by FastAPI and Alembic |
 | `JWT_SECRET_KEY` | Required for JWT issuance and verification | Random signing key of at least 32 characters |
 | `JWT_ACCESS_TOKEN_EXPIRE_MINUTES` | `30` | Access token lifetime in minutes, from 1 through 1440 |
+| `WS_ALLOWED_ORIGINS` | `["http://localhost:8000","http://127.0.0.1:8000"]` | JSON array of exact browser Origin values |
+| `WS_AUTH_TIMEOUT_SECONDS` | `5` | Deadline from upgrade through token and user verification |
+| `WS_MAX_FRAME_BYTES` | `4096` | UTF-8 byte limit for the application authentication message |
+| `WS_OUTBOUND_QUEUE_SIZE` | `16` | Number of queued messages per authenticated connection |
+| `WS_SEND_TIMEOUT_SECONDS` | `2` | Timeout for each application send or close |
+| `WS_MAX_CONNECTIONS` | `256` | Maximum pending and authenticated connections per worker |
 
 Compose runs PostgreSQL with a named data volume and publishes the port on loopback only. Change `POSTGRES_PORT` if the default is already in use. PostgreSQL applies its initialization settings when the volume is empty. Keep your connection settings consistent with the database already initialized in that volume.
 
@@ -41,7 +47,8 @@ With the virtual environment active:
 docker compose up -d --wait postgres
 python -m alembic upgrade head
 python -m alembic current
-python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000 \
+  --ws websockets --ws-max-size 16384 --ws-max-queue 4 --ws-per-message-deflate false
 ```
 
 Migration `0002` adds the users table after the `0001` baseline. Migration `0003` adds conversations and messages while preserving existing users. The readiness probe checks connectivity with `SELECT 1`.
@@ -176,7 +183,65 @@ HTTP 200 returns a page of message objects. An empty page is `{"items":[],"next_
 
 ### Known limitations
 
-Conversation lists are unpaginated. Message cursors are tied to stored messages and support backward history pagination. Pages are live reads, so they do not provide a snapshot or guarantee delivery of messages that commit late. This phase provides REST only and supports one-to-one conversations.
+Conversation lists are unpaginated. Message cursors are tied to stored messages and support backward history pagination. Pages are live reads, so they do not provide a snapshot or guarantee delivery of messages that commit late. Conversation and message operations use REST and support one-to-one conversations.
+
+## WebSocket authentication
+
+Connect to `/api/ws` and send `{"type":"auth","token":"<access token>"}` as the first text message. The token comes from `POST /api/auth/login`. After JWT verification and PostgreSQL user lookup, the server replies with `{"type":"auth_ok"}`. The socket then stays idle until the client disconnects or the token expires. Additional client messages are policy violations. To use a fresh token, open a new connection and authenticate again.
+
+Browser Origins must exactly match a configured value, including scheme and port. Clients that omit Origin still need a valid token. Query strings are rejected. Use `wss://` outside local development and keep frame-level debug logging disabled. Configure upstream components to omit query strings from access logs.
+
+The application uses close code `1008` for policy and authentication failures, `1013` for database availability, lookup timeout, and capacity failures, and `1011` for unexpected database errors. Lifespan cleanup closes remaining connections with `1001` when it controls the close. The ASGI server can close connections earlier during shutdown. The Uvicorn transport limit applies before the ASGI message reaches the application and uses `1009`; keep `--ws-max-size` slightly above `WS_MAX_FRAME_BYTES` to allow application-level rejection near the configured limit.
+
+Run one ASGI worker. Each authenticated socket has a dedicated writer and a bounded queue. The per-worker limit includes connections awaiting authentication. Database lookups use short-lived sessions in worker threads with a three-second PostgreSQL statement timeout. An expired authentication deadline closes the socket immediately while a running synchronous lookup finishes and releases its session. Conversation subscriptions, message broadcasting, and recovery are outside this phase.
+
+### Manual verification on an isolated database
+
+```bash
+docker compose exec -T postgres sh -c 'createdb -U "$POSTGRES_USER" messageops_test_phase242'
+POSTGRES_DB=messageops_test_phase242 python -m alembic upgrade head
+POSTGRES_DB=messageops_test_phase242 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 \
+  --ws websockets --ws-max-size 16384 --ws-max-queue 4 --ws-per-message-deflate false
+```
+
+Create the database once. With the isolated server running, use a second terminal in the active virtual environment to create a disposable account and check authentication and Origin rejection.
+
+```bash
+python - <<'PY'
+import json
+from secrets import token_urlsafe
+from urllib.request import Request, urlopen
+
+from websockets.exceptions import ConnectionClosed
+from websockets.sync.client import connect
+
+base = "127.0.0.1:8000"
+credentials = json.dumps({
+    "username": "ws_" + token_urlsafe(12).replace("-", "_"),
+    "password": token_urlsafe(24),
+}).encode()
+
+def post(operation):
+    request = Request(f"http://{base}/api/auth/{operation}", credentials,
+                      {"Content-Type": "application/json"})
+    with urlopen(request, timeout=5) as response:
+        return json.load(response)
+
+post("register")
+token = post("login")["access_token"]
+with connect(f"ws://{base}/api/ws", origin=f"http://{base}") as socket:
+    socket.send(json.dumps({"type": "auth", "token": token}))
+    assert json.loads(socket.recv(timeout=5)) == {"type": "auth_ok"}
+with connect(f"ws://{base}/api/ws", origin="https://other.example") as socket:
+    try:
+        socket.recv(timeout=5)
+    except ConnectionClosed as error:
+        assert error.rcvd is not None and error.rcvd.code == 1008
+    else:
+        raise AssertionError("Unexpected message from rejected connection")
+print("WebSocket authentication and Origin rejection passed")
+PY
+```
 
 ## Tests and configuration checks
 

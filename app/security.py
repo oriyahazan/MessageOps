@@ -10,6 +10,7 @@ from argon2.exceptions import VerifyMismatchError
 from fastapi import Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import ValidationError
+from sqlalchemy.orm import Session
 
 from app.config import AuthSettings
 from app.database import DatabaseSession
@@ -55,29 +56,35 @@ def create_access_token(user_id: UUID, settings: AuthSettings) -> str:
     )
 
 
+def decode_access_token(token: str) -> tuple[UUID, int]:
+    settings = get_auth_settings()
+    try:
+        claims = jwt.decode(
+            token,
+            settings.jwt_secret_key.get_secret_value(),
+            algorithms=[JWT_ALGORITHM],
+            options={"require": ["sub", "iat", "exp"]},
+        )
+        return UUID(claims["sub"]), int(claims["exp"])
+    except (jwt.InvalidTokenError, ValueError, TypeError, OverflowError):
+        raise authentication_failed() from None
+
+
+def require_user(session: Session, user_id: UUID) -> User:
+    user = session.get(User, user_id)
+    if user is None:
+        raise authentication_failed()
+    return user
+
+
 def get_current_user(
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
     session: DatabaseSession,
 ) -> User:
     if credentials is None:
         raise authentication_failed()
-
-    settings = get_auth_settings()
-    try:
-        claims = jwt.decode(
-            credentials.credentials,
-            settings.jwt_secret_key.get_secret_value(),
-            algorithms=[JWT_ALGORITHM],
-            options={"require": ["sub", "iat", "exp"]},
-        )
-        user_id = UUID(claims["sub"])
-    except (jwt.InvalidTokenError, ValueError):
-        raise authentication_failed() from None
-
-    user = session.get(User, user_id)
-    if user is None:
-        raise authentication_failed()
-    return user
+    user_id, _ = decode_access_token(credentials.credentials)
+    return require_user(session, user_id)
 
 
 CurrentUser = Annotated[User, Depends(get_current_user)]

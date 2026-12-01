@@ -11,15 +11,17 @@ from app.database import is_database_unavailable
 from app.health import router as health_router
 from app.messages import router as messages_router
 from app.users import router as users_router
+from app.websockets import lifespan, router as websocket_router
 
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="MessageOps", version="0.1.0")
+app = FastAPI(title="MessageOps", version="0.1.0", lifespan=lifespan)
 app.include_router(health_router)
 app.include_router(auth_router)
 app.include_router(users_router)
 app.include_router(conversations_router)
 app.include_router(messages_router)
+app.include_router(websocket_router)
 
 
 @app.exception_handler(RequestValidationError)

@@ -37,3 +37,16 @@ class AuthSettings(BaseSettings):
 
     jwt_secret_key: SecretStr = Field(min_length=32)
     jwt_access_token_expire_minutes: int = Field(default=30, ge=1, le=1440)
+
+
+class WebSocketSettings(BaseSettings):
+    model_config = AuthSettings.model_config
+
+    ws_allowed_origins: list[str] = Field(
+        default_factory=lambda: ["http://localhost:8000", "http://127.0.0.1:8000"]
+    )
+    ws_auth_timeout_seconds: float = Field(default=5, gt=0, le=60)
+    ws_max_frame_bytes: int = Field(default=4096, ge=512, le=65536)
+    ws_outbound_queue_size: int = Field(default=16, ge=1, le=256)
+    ws_send_timeout_seconds: float = Field(default=2, gt=0, le=30)
+    ws_max_connections: int = Field(default=256, ge=1, le=10000)
