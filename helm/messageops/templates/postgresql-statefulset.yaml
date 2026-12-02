@@ -1,0 +1,73 @@
+{{- $postgresql := .Values.postgresql -}}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "messageops.postgresql.fullname" . }}
+  labels:
+    {{- include "messageops.postgresql.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "messageops.postgresql.headlessName" . }}
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "messageops.postgresql.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "messageops.postgresql.labels" . | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: postgres
+          image: {{ printf "%s:%s" $postgresql.image.repository (toString $postgresql.image.tag) | quote }}
+          imagePullPolicy: {{ $postgresql.image.pullPolicy }}
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: POSTGRES_DB
+              value: {{ $postgresql.database | quote }}
+            - name: POSTGRES_USER
+              value: {{ $postgresql.username | quote }}
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $postgresql.existingSecret.name | quote }}
+                  key: {{ $postgresql.existingSecret.passwordKey | quote }}
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+          startupProbe:
+            exec:
+              command:
+                {{- include "messageops.postgresql.probeCommand" . | nindent 16 }}
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 60
+          readinessProbe:
+            exec:
+              command:
+                {{- include "messageops.postgresql.probeCommand" . | nindent 16 }}
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            exec:
+              command:
+                {{- include "messageops.postgresql.probeCommand" . | nindent 16 }}
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          {{- include "messageops.postgresql.labels" . | nindent 10 }}
+      spec:
+        storageClassName: {{ $postgresql.persistence.storageClass | quote }}
+        accessModes:
+          - {{ $postgresql.persistence.accessMode | quote }}
+        resources:
+          requests:
+            storage: {{ $postgresql.persistence.size | quote }}

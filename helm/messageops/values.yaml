@@ -1,0 +1,14 @@
+postgresql:
+  image:
+    repository: postgres
+    tag: "17"
+    pullPolicy: IfNotPresent
+  database: messageops
+  username: messageops
+  existingSecret:
+    name: messageops-postgres-secret
+    passwordKey: POSTGRES_PASSWORD
+  persistence:
+    storageClass: standard
+    size: 2Gi
+    accessMode: ReadWriteOnce
