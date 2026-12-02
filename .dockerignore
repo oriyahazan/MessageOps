@@ -1,0 +1,22 @@
+# Exclude everything by default
+*
+
+# Include required application files
+!Dockerfile
+!requirements.txt
+!app/
+!app/**
+!alembic/
+!alembic/**
+!alembic.ini
+
+# Exclude Python cache files
+**/__pycache__/
+**/*.pyc
+**/*.pyo
+
+# Exclude sensitive files
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
