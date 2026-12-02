@@ -12,3 +12,36 @@ postgresql:
     storageClass: standard
     size: 2Gi
     accessMode: ReadWriteOnce
+
+application:
+  postgresql:
+    # Leave empty to use the chart's PostgreSQL ClusterIP Service.
+    host: ""
+    port: 5432
+  auth:
+    accessTokenExpireMinutes: 30
+  websocket:
+    allowedOrigins:
+      - http://localhost:8000
+      - http://127.0.0.1:8000
+    authTimeoutSeconds: 5
+    maxFrameBytes: 4096
+    outboundQueueSize: 16
+    sendTimeoutSeconds: 2
+    maxConnections: 256
+    pollIntervalSeconds: 2
+    replayBatchSize: 32
+    maxSubscriptions: 16
+  logLevel: INFO
+
+migration:
+  enabled: true
+  image:
+    repository: messageops
+    tag: "1.0"
+    pullPolicy: IfNotPresent
+  backoffLimit: 2
+  activeDeadlineSeconds: 300
+  readiness:
+    attempts: 10
+    intervalSeconds: 3

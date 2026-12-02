@@ -1,0 +1,27 @@
+{{- $app := .Values.application -}}
+{{- $ws := $app.websocket -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "messageops.application.configMapName" . }}
+  labels:
+    app.kubernetes.io/name: {{ .Chart.Name }}
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: application
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+data:
+  POSTGRES_DB: {{ .Values.postgresql.database | quote }}
+  POSTGRES_USER: {{ .Values.postgresql.username | quote }}
+  POSTGRES_HOST: {{ default (include "messageops.postgresql.fullname" .) $app.postgresql.host | quote }}
+  POSTGRES_PORT: {{ $app.postgresql.port | quote }}
+  JWT_ACCESS_TOKEN_EXPIRE_MINUTES: {{ $app.auth.accessTokenExpireMinutes | quote }}
+  WS_ALLOWED_ORIGINS: {{ $ws.allowedOrigins | mustToJson | quote }}
+  WS_AUTH_TIMEOUT_SECONDS: {{ $ws.authTimeoutSeconds | quote }}
+  WS_MAX_FRAME_BYTES: {{ $ws.maxFrameBytes | quote }}
+  WS_OUTBOUND_QUEUE_SIZE: {{ $ws.outboundQueueSize | quote }}
+  WS_SEND_TIMEOUT_SECONDS: {{ $ws.sendTimeoutSeconds | quote }}
+  WS_MAX_CONNECTIONS: {{ $ws.maxConnections | quote }}
+  WS_POLL_INTERVAL_SECONDS: {{ $ws.pollIntervalSeconds | quote }}
+  WS_REPLAY_BATCH_SIZE: {{ $ws.replayBatchSize | quote }}
+  WS_MAX_SUBSCRIPTIONS: {{ $ws.maxSubscriptions | quote }}
+  LOG_LEVEL: {{ $app.logLevel | quote }}
