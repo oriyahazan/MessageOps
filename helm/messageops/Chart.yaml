@@ -1,6 +1,6 @@
 apiVersion: v2
 name: messageops
-description: PostgreSQL infrastructure for MessageOps
+description: MessageOps backend and PostgreSQL infrastructure
 type: application
 version: 0.1.0
 appVersion: "1.0"

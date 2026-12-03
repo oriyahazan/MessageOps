@@ -1,0 +1,73 @@
+{{- $backend := .Values.backend -}}
+{{- $image := merge (deepCopy $backend.image) .Values.migration.image -}}
+{{- $postgresSecret := .Values.postgresql.existingSecret -}}
+{{- $authSecret := $backend.auth.existingSecret -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "messageops.backend.fullname" . }}
+  labels:
+    {{- include "messageops.backend.labels" . | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "messageops.backend.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "messageops.backend.labels" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/application-configmap.yaml") . | sha256sum | quote }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: backend
+          image: {{ printf "%s:%s" $image.repository (toString $image.tag) | quote }}
+          imagePullPolicy: {{ $image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: http
+              containerPort: 8000
+          envFrom:
+            - configMapRef:
+                name: {{ include "messageops.application.configMapName" . | quote }}
+          env:
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $postgresSecret.name | quote }}
+                  key: {{ $postgresSecret.passwordKey | quote }}
+            - name: JWT_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $authSecret.name | quote }}
+                  key: {{ $authSecret.jwtSecretKey | quote }}
+          startupProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            {{- toYaml $backend.probes.startup | nindent 12 }}
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            {{- toYaml $backend.probes.liveness | nindent 12 }}
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            {{- toYaml $backend.probes.readiness | nindent 12 }}
+          resources:
+            {{- toYaml $backend.resources | nindent 12 }}

@@ -34,6 +34,36 @@ application:
     maxSubscriptions: 16
   logLevel: INFO
 
+backend:
+  # Defaults to migration.image. Override repository, tag, or pullPolicy here.
+  image: {}
+  auth:
+    existingSecret:
+      name: messageops-auth-secret
+      jwtSecretKey: JWT_SECRET_KEY
+  service:
+    port: 80
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+  probes:
+    startup:
+      periodSeconds: 2
+      timeoutSeconds: 2
+      failureThreshold: 30
+    liveness:
+      periodSeconds: 10
+      timeoutSeconds: 2
+      failureThreshold: 3
+    readiness:
+      periodSeconds: 5
+      timeoutSeconds: 4
+      failureThreshold: 2
+
 migration:
   enabled: true
   image:
