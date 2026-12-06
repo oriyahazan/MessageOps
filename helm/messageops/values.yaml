@@ -24,6 +24,8 @@ application:
     allowedOrigins:
       - http://localhost:8000
       - http://127.0.0.1:8000
+      - http://messageops.local
+      - http://messageops.local:8888
     authTimeoutSeconds: 5
     maxFrameBytes: 4096
     outboundQueueSize: 16
@@ -63,6 +65,18 @@ backend:
       periodSeconds: 5
       timeoutSeconds: 4
       failureThreshold: 2
+
+ingress:
+  enabled: true
+  className: nginx
+  # Update application.websocket.allowedOrigins when changing the browser-facing host.
+  host: messageops.local
+  path: /
+  pathType: Prefix
+  annotations:
+    # Allow up to one hour between successive upstream reads or writes.
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
 
 migration:
   enabled: true
