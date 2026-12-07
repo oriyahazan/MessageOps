@@ -9,7 +9,9 @@ metadata:
   labels:
     {{- include "messageops.backend.labels" . | nindent 4 }}
 spec:
+  {{- if not .Values.autoscaling.enabled }}
   replicas: 1
+  {{- end }}
   strategy:
     type: Recreate
   selector:
