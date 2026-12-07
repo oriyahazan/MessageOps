@@ -1,0 +1,26 @@
+postgresql:
+  persistence:
+    storageClass: standard
+
+application:
+  websocket:
+    allowedOrigins:
+      - http://localhost:8000
+      - http://127.0.0.1:8000
+      - http://messageops.local
+      - http://messageops.local:8888
+
+ingress:
+  enabled: true
+  className: nginx
+  host: messageops.local
+  annotations:
+    # Allow up to one hour between successive upstream reads or writes.
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+
+migration:
+  # The backend inherits this image.
+  image:
+    repository: messageops
+    tag: "1.0"

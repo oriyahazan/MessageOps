@@ -1,3 +1,4 @@
+# Use values-local.yaml for Minikube. Set migration.image in other environments.
 postgresql:
   image:
     repository: postgres
@@ -9,7 +10,8 @@ postgresql:
     name: messageops-postgres-secret
     passwordKey: POSTGRES_PASSWORD
   persistence:
-    storageClass: standard
+    # Leave unset to use the cluster's default StorageClass.
+    storageClass: null
     size: 2Gi
     accessMode: ReadWriteOnce
 
@@ -21,11 +23,7 @@ application:
   auth:
     accessTokenExpireMinutes: 30
   websocket:
-    allowedOrigins:
-      - http://localhost:8000
-      - http://127.0.0.1:8000
-      - http://messageops.local
-      - http://messageops.local:8888
+    allowedOrigins: []
     authTimeoutSeconds: 5
     maxFrameBytes: 4096
     outboundQueueSize: 16
@@ -67,22 +65,19 @@ backend:
       failureThreshold: 2
 
 ingress:
-  enabled: true
-  className: nginx
+  enabled: false
+  className: ""
   # Update application.websocket.allowedOrigins when changing the browser-facing host.
-  host: messageops.local
+  host: ""
   path: /
   pathType: Prefix
-  annotations:
-    # Allow up to one hour between successive upstream reads or writes.
-    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
-    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+  annotations: {}
 
 migration:
   enabled: true
   image:
-    repository: messageops
-    tag: "1.0"
+    repository: ""
+    tag: ""
     pullPolicy: IfNotPresent
   backoffLimit: 2
   activeDeadlineSeconds: 300
