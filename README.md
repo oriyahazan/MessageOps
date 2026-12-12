@@ -345,6 +345,76 @@ docker compose --env-file .env.example config --quiet
 
 The integration fixture requires a database name beginning with `messageops_test_` distinct from the configured application database. It applies migrations there and uses randomly named test users so reruns can reuse the test database. Test rows remain in that database. Running pytest without `MESSAGEOPS_TEST_DATABASE` runs the tests that can operate without PostgreSQL and skips the integration cases. Offline SQL generation uses the database settings and works with PostgreSQL stopped.
 
+### Optional Redis Pub/Sub
+
+Set `REDIS_ENABLED=true` in `.env` and run `docker compose up -d --build`.
+`REDIS_ENABLED` defaults to `false`. `REDIS_URL` defaults to
+`redis://redis:6379/0` inside Compose. For a backend running directly on the
+host, use a URL reachable from that process. Keep URLs with credentials in
+runtime secrets. Compose uses `redis:7.4.12-alpine` without a published port,
+RDB snapshots, or AOF. Backend startup does not depend on Redis.
+
+Each backend owns its WebSocket connections and one Redis subscriber. The
+sender commits the message and conversation position in PostgreSQL, signals
+local subscriptions, and sends the HTTP response. A response background task
+publishes the conversation, message, and sender-instance UUIDs on
+`messageops:message-committed:v1`. Redis Pub/Sub keeps no history. Use a
+separate Redis service per deployment that needs channel isolation, since Redis
+database indexes share Pub/Sub channels.
+
+Receiving replicas wake local subscriptions for the conversation. They read
+authorized rows from PostgreSQL after the last position sent on each
+subscription, in batches up to `WS_REPLAY_BATCH_SIZE`. The sender ignores its
+own notification. Duplicate or out-of-order hints can trigger extra reads,
+while the per-subscription cursor keeps WebSocket frames ordered and prevents
+duplicate frames on that subscription. Idempotent HTTP retries return the
+existing row and skip publishing.
+
+Publishing has a one-second deadline and a capped Redis connection pool.
+A failed, dropped, or unsent notification leaves the PostgreSQL commit and
+local wake-up intact. Active subscriptions reconcile on their existing
+`WS_POLL_INTERVAL_SECONDS` interval (two seconds by default), including when
+Redis is healthy, to cover the commit-to-publish gap. This costs one periodic
+read per idle subscription. A subscriber verifies idle connections and retries
+with jittered exponential backoff capped at five seconds. On subscription
+confirmation it immediately wakes all active local subscriptions for
+reconciliation. Catch-up timing depends on PostgreSQL availability, backlog,
+and WebSocket backpressure.
+
+`/health/live` remains process-only and `/health/ready` checks PostgreSQL.
+`/metrics` exposes the following Redis metrics without labels.
+
+| Metric | Meaning |
+|---|---|
+| `messageops_redis_enabled` | Redis configured for this worker |
+| `messageops_redis_available` | Subscriber connected and subscription confirmed |
+| `messageops_redis_publish_failures_total` | Failed or timed-out publish attempts |
+| `messageops_redis_events_received_total` | Valid received notifications, including self notifications |
+| `messageops_redis_reconnections_total` | Subscription confirmations after the initial connection |
+
+Structured Redis logs record state transitions and failed publications without
+URLs or event payloads. Alerting can combine enabled and availability gauges
+and track publish failure rates.
+
+To include the two-replica integration tests, set `MESSAGEOPS_TEST_REDIS_URL`
+to a dedicated local Redis instance reachable from pytest, together with
+`MESSAGEOPS_TEST_DATABASE`. These tests need a TCP `redis://` URL and simulate
+an outage through a local proxy. For host-based testing, a temporary Redis
+container can bind to loopback.
+
+```bash
+docker run --rm -p 127.0.0.1:56379:6379 --tmpfs /data redis:7.4.12-alpine \
+  redis-server --save "" --appendonly no
+```
+
+In a second terminal, with the dedicated PostgreSQL database set up as above:
+
+```bash
+MESSAGEOPS_TEST_REDIS_URL=redis://127.0.0.1:56379/0 \
+  MESSAGEOPS_TEST_DATABASE=messageops_test_phase23 python -m pytest -q
+node --test tests/*.test.mjs
+```
+
 ### Migrating to durable message positions (revision 0004)
 
 Stop the API and any other message writers before upgrading. Keep PostgreSQL

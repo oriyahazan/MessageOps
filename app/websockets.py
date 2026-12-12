@@ -14,7 +14,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app.config import WebSocketSettings
+from app.config import RedisSettings, WebSocketSettings
 from app.database import get_engine, is_database_unavailable, record_database_failure
 from app.delivery import read_batch
 from app.observability import (
@@ -22,6 +22,7 @@ from app.observability import (
     ws_active, ws_auth_failures, ws_connections, ws_disconnections,
     ws_subscription_failures, ws_subscriptions,
 )
+from app.redis_notifications import redis_notifications
 from app.security import decode_access_token, require_user
 
 router = APIRouter()
@@ -264,6 +265,11 @@ class ConnectionManager:
         for wake in self.watchers.get(conversation_id, ()):
             wake.set()
 
+    def reconcile(self) -> None:
+        for watchers in self.watchers.values():
+            for wake in watchers:
+                wake.set()
+
     def register(self, user_id: UUID, connection: Connection) -> None:
         self.connections.setdefault(user_id, set()).add(connection)
 
@@ -287,12 +293,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     configure_logging()
     manager = ConnectionManager(WebSocketSettings())
     app.state.websocket_manager = manager
-    log_event("application_started")
-    try:
-        yield
-    finally:
-        await manager.shutdown()
-        log_event("application_stopped")
+    async with redis_notifications(
+        RedisSettings(), manager.wake_conversation, manager.reconcile
+    ) as notifications:
+        app.state.redis_notifications = notifications
+        log_event("application_started")
+        try:
+            yield
+        finally:
+            await manager.shutdown()
+            log_event("application_stopped")
 
 
 async def receive_frame(websocket: WebSocket, max_bytes: int) -> dict:

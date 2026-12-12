@@ -15,6 +15,12 @@ services:
       timeout: 3s
       retries: 10
 
+  redis:
+    image: redis:7.4.12-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    tmpfs:
+      - /data
+
   migrate:
     image: messageops:1.0
     env_file:

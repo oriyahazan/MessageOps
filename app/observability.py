@@ -61,6 +61,22 @@ database_failures = Counter(
     "messageops_database_failures", "Database failures at operation boundaries", ("category",),
     registry=registry,
 )
+redis_enabled = Gauge(
+    "messageops_redis_enabled", "Whether Redis notification is configured", registry=registry,
+)
+redis_available = Gauge(
+    "messageops_redis_available", "Whether the Redis subscription is active", registry=registry,
+)
+redis_publish_failures = Counter(
+    "messageops_redis_publish_failures", "Failed Redis notification publishes", registry=registry,
+)
+redis_events_received = Counter(
+    "messageops_redis_events_received", "Valid Redis notifications received", registry=registry,
+)
+redis_reconnections = Counter(
+    "messageops_redis_reconnections", "Redis subscriptions restored after a disconnect",
+    registry=registry,
+)
 for reason in (
     "peer", "policy", "expired", "slow_client", "subscription_limit", "capacity",
     "database", "shutdown", "internal",

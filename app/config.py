@@ -53,3 +53,10 @@ class WebSocketSettings(BaseSettings):
     ws_poll_interval_seconds: float = Field(default=2, gt=0, le=60)
     ws_replay_batch_size: int = Field(default=32, ge=1, le=256)
     ws_max_subscriptions: int = Field(default=16, ge=1, le=256)
+
+
+class RedisSettings(BaseSettings):
+    model_config = AuthSettings.model_config
+
+    redis_enabled: bool = False
+    redis_url: SecretStr = SecretStr("redis://redis:6379/0")
