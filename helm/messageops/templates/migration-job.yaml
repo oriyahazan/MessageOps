@@ -8,6 +8,9 @@ metadata:
   name: {{ printf "%s-migrate" (.Release.Name | trunc 45 | trimSuffix "-") }}
   labels:
     {{- include "messageops.migration.labels" . | nindent 4 }}
+  annotations:
+    argocd.argoproj.io/hook: PreSync
+    argocd.argoproj.io/hook-delete-policy: BeforeHookCreation,HookSucceeded
 spec:
   backoffLimit: {{ $migration.backoffLimit }}
   activeDeadlineSeconds: {{ $migration.activeDeadlineSeconds }}
