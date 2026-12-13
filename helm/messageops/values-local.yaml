@@ -23,4 +23,7 @@ migration:
   # The backend inherits this image.
   image:
     repository: messageops
-    tag: "1.0"
+    tag: "1.2"
+
+redis:
+  enabled: true

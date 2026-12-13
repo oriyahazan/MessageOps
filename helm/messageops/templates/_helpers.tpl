@@ -6,19 +6,43 @@
 {{- printf "%s-app-config" (.Release.Name | trunc 45 | trimSuffix "-") -}}
 {{- end -}}
 
+{{- define "messageops.component.fullname" -}}
+{{- printf "%s-%s" (.root.Release.Name | trunc 45 | trimSuffix "-") .component -}}
+{{- end -}}
+
+{{- define "messageops.component.selectorLabels" -}}
+app.kubernetes.io/name: {{ .root.Chart.Name }}
+app.kubernetes.io/instance: {{ .root.Release.Name }}
+app.kubernetes.io/component: {{ .component }}
+{{- end -}}
+
+{{- define "messageops.component.labels" -}}
+{{ include "messageops.component.selectorLabels" . }}
+app.kubernetes.io/managed-by: {{ .root.Release.Service }}
+{{- end -}}
+
 {{- define "messageops.backend.fullname" -}}
-{{- printf "%s-backend" (.Release.Name | trunc 45 | trimSuffix "-") -}}
+{{ include "messageops.component.fullname" (dict "root" . "component" "backend") }}
 {{- end -}}
 
 {{- define "messageops.backend.selectorLabels" -}}
-app.kubernetes.io/name: {{ .Chart.Name }}
-app.kubernetes.io/instance: {{ .Release.Name }}
-app.kubernetes.io/component: backend
+{{ include "messageops.component.selectorLabels" (dict "root" . "component" "backend") }}
 {{- end -}}
 
 {{- define "messageops.backend.labels" -}}
-{{ include "messageops.backend.selectorLabels" . }}
-app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{ include "messageops.component.labels" (dict "root" . "component" "backend") }}
+{{- end -}}
+
+{{- define "messageops.redis.fullname" -}}
+{{ include "messageops.component.fullname" (dict "root" . "component" "redis") }}
+{{- end -}}
+
+{{- define "messageops.redis.selectorLabels" -}}
+{{ include "messageops.component.selectorLabels" (dict "root" . "component" "redis") }}
+{{- end -}}
+
+{{- define "messageops.redis.labels" -}}
+{{ include "messageops.component.labels" (dict "root" . "component" "redis") }}
 {{- end -}}
 
 {{- define "messageops.migration.labels" -}}

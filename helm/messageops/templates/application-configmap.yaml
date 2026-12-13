@@ -25,3 +25,9 @@ data:
   WS_REPLAY_BATCH_SIZE: {{ $ws.replayBatchSize | quote }}
   WS_MAX_SUBSCRIPTIONS: {{ $ws.maxSubscriptions | quote }}
   LOG_LEVEL: {{ $app.logLevel | quote }}
+  REDIS_ENABLED: {{ .Values.redis.enabled | quote }}
+  {{- if .Values.redis.enabled }}
+  REDIS_URL: {{ printf "redis://%s:%s/0" (include "messageops.redis.fullname" .) (toString .Values.redis.service.port) | quote }}
+  {{- else }}
+  REDIS_URL: ""
+  {{- end }}

@@ -90,3 +90,21 @@ migration:
   readiness:
     attempts: 10
     intervalSeconds: 3
+
+redis:
+  enabled: false
+  # Keep at one for Pub/Sub. Independent Redis pods do not share events.
+  replicaCount: 1
+  image:
+    repository: redis
+    tag: "7.4.12-alpine"
+    pullPolicy: IfNotPresent
+  service:
+    port: 6379
+  resources:
+    requests:
+      cpu: 50m
+      memory: 32Mi
+    limits:
+      cpu: 250m
+      memory: 128Mi
