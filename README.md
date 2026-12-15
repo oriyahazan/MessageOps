@@ -1,6 +1,116 @@
 # MessageOps
 
-MessageOps is a single-instance workplace messaging system. Open the Phase 2.5.1 workspace at `http://127.0.0.1:8000/app` after starting FastAPI.
+MessageOps is a workplace messaging application and DevOps portfolio project. GitHub Actions tests and publishes the application. Argo CD deploys it to Kubernetes from a Helm chart in this repository.
+
+For local development, follow the [WSL setup](#local-setup-in-wsl) and open `http://127.0.0.1:8000/app` after starting FastAPI.
+
+## Architecture
+
+- A Python 3.12 modular monolith runs FastAPI on Uvicorn and serves the HTML, CSS and JavaScript workspace. REST handles authenticated operations and idempotent message submission. WebSockets deliver live messages and replay missed updates.
+- SQLAlchemy manages persistence and Alembic manages schema changes. PostgreSQL 17 is the source of truth. Messages commit before acknowledgement or notification. Redis Pub/Sub wakes subscribers across replicas, which read committed messages from PostgreSQL.
+- Docker Compose supports local development. The Minikube configuration enables Redis and routes `messageops.local` through NGINX Ingress to a ClusterIP Service. PostgreSQL runs as a StatefulSet with persistent storage. The backend runs one replica with a `Recreate` strategy, so upgrades can interrupt service. The optional HorizontalPodAutoscaler is disabled.
+- The backend exposes startup and liveness checks at `/health/live`, database readiness at `/health/ready`, Prometheus metrics at `/metrics` and structured JSON logs on stdout.
+
+## CI/CD and GitOps
+
+```mermaid
+flowchart TD
+    A[Pull request or push to main] --> B[Pytest with PostgreSQL]
+    A --> C[Node.js frontend tests]
+    A --> D[Helm lint and template]
+    B --> E[Docker Buildx]
+    C --> E
+    D --> E
+    E -->|Push to main only| F[Docker Hub image tagged with commit SHA]
+    F --> G[Bot updates values-gitops.yaml on main]
+    G --> H[Argo CD renders Helm chart]
+    H --> I[PreSync Job runs Alembic]
+    I -->|Success| J[Kubernetes applies desired resources]
+    J --> K[Verify rollout and readiness]
+```
+
+### From push to deployment
+
+1. [MessageOps CI](.github/workflows/ci.yml) runs three parallel checks on pull requests targeting `main` and pushes to `main`. Python 3.12 runs `python -m pytest -q` against an isolated PostgreSQL 17 database. Node.js 22 runs `node --test tests/*.test.mjs`. Helm runs `lint` and `template` with `values-local.yaml`. CI does not supply Redis for the optional integration tests or validate the combined GitOps values.
+2. Docker Buildx builds after all three checks pass. Only pushes to `main` log in and publish to Docker Hub using the full source commit SHA as the tag. Configure the Actions secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`. The publishing account must match the configured repository, `docker.io/oriyahazan/messageops`.
+3. After publication, the GitOps job uses repository write access to regenerate [values-gitops.yaml](helm/messageops/values-gitops.yaml). It pins both backend and migration images to the same SHA and pushes a bot commit to `main` if the file changed. Keep other configuration outside this generated file.
+4. The [Argo CD Application](argocd/messageops-application.yaml) tracks `main` at `helm/messageops`. It applies `values-local.yaml` followed by `values-gitops.yaml` over chart defaults and automatically syncs release `messageops` into the `messageops` namespace. Chart changes can sync **before CI finishes** because Argo CD watches the same branch.
+5. The [PreSync Job](helm/messageops/templates/migration-job.yaml) checks PostgreSQL with `SELECT 1` and runs `alembic upgrade head`. A successful hook allows the normal sync to proceed. `HookSucceeded` removes successful Jobs. `BeforeHookCreation` removes a previous named Job before the next attempt. Inspect failed Jobs before retrying.
+
+Self-Heal restores managed resources after manual drift. Automatic pruning removes managed resources deleted from the rendered chart when `prune: true`. **Policy discrepancy at rollback commit `afea19e`** — the committed Application sets `prune: false`. The local manifest enables pruning. Check the live setting below. The Application manifest sits outside the chart path, so chart sync alone does not update this policy.
+
+### Deploy and verify on a prepared cluster
+
+Use a cluster with Argo CD in `argocd`, repository access, a `messageops` namespace, the `standard` StorageClass and an NGINX ingress controller. Supply `messageops-postgres-secret` (key `POSTGRES_PASSWORD`) and `messageops-auth-secret` (key `JWT_SECRET_KEY`) outside Git.
+
+**Fresh-cluster limitation** — PreSync needs the `messageops-app-config` ConfigMap, PostgreSQL Secret and reachable PostgreSQL Service and database before normal sync creates the chart resources. Bootstrap these dependencies separately or resolve the ordering before a first installation.
+
+Run from the repository root. Review the context and pruning policy before applying the Application, which enables automated deployment.
+
+```bash
+kubectl config current-context
+chart=helm/messageops
+helm lint "$chart" -f "$chart/values-local.yaml"
+helm template messageops "$chart" -f "$chart/values-local.yaml" -f "$chart/values-gitops.yaml" > /dev/null
+kubectl apply -f argocd/messageops-application.yaml
+kubectl -n argocd get application messageops -o jsonpath='{.spec.syncPolicy.automated}{"\n"}'
+kubectl -n argocd get application messageops -w
+```
+
+Wait for `Synced` and `Healthy` at the intended Git revision, then stop the watch with Ctrl+C. Compare the deployed image tag with the values file. The bot commit SHA differs from the image SHA.
+
+```bash
+kubectl -n messageops get deployment,statefulset,pods,service,ingress,pvc
+kubectl -n messageops rollout status deployment/messageops-backend --timeout=180s
+kubectl -n messageops get deployment messageops-backend -o jsonpath='{.spec.template.spec.containers[0].image}{"\n"}'
+kubectl -n messageops port-forward service/messageops-backend 8000:80
+```
+
+Run the [service checks](#service-checks) in another terminal. For sync errors, migration failures or restarts, inspect the operation history, events and available logs. Replace `POD_NAME` with the affected backend pod. Previous logs require a restarted container in the same pod.
+
+```bash
+kubectl -n argocd describe application messageops
+kubectl -n messageops get events --sort-by=.metadata.creationTimestamp
+kubectl -n messageops describe job messageops-migrate
+kubectl -n messageops logs job/messageops-migrate
+kubectl -n messageops describe pod POD_NAME
+kubectl -n messageops logs POD_NAME --previous
+```
+
+### GitOps rollback
+
+On an up-to-date `main`, use `git log -p -- helm/messageops/values-gitops.yaml` to identify a previous full image SHA. Confirm the tag still exists on Docker Hub and the old application and migration image support the current schema. An image rollback does not downgrade PostgreSQL.
+
+Edit both `backend.image.tag` and `migration.image.tag` to the selected SHA. Review and validate locally because `[skip ci]` prevents a replacement build and **also skips automated validation**.
+
+```bash
+chart=helm/messageops
+helm lint "$chart" -f "$chart/values-local.yaml" -f "$chart/values-gitops.yaml"
+helm template messageops "$chart" -f "$chart/values-local.yaml" -f "$chart/values-gitops.yaml" | grep 'image:'
+git diff -- helm/messageops/values-gitops.yaml
+git commit -m "Roll back MessageOps image [skip ci]" -- helm/messageops/values-gitops.yaml
+git push origin main
+```
+
+Argo CD still observes the rollback commit. Repeat the sync, image and readiness checks above.
+
+### Validated scenarios
+
+The completed deployment exercise recorded these outcomes. Git history documents the changes, while cluster outcomes come from the exercise.
+
+- A push triggered validation, publication, a GitOps update and automated Kubernetes deployment.
+- The PreSync migration completed successfully before rollout.
+- Self-Heal restored a manually modified Service configuration.
+- With pruning enabled, Argo CD removed the temporary ConfigMap added in `a38caf5` and removed from Git in `907701d`.
+- Rollback commit `afea19e` restored the previously published image from `7637b50` for both workloads.
+
+### Remaining limitations and follow-up
+
+- Migration failure testing was intentionally deferred. Verify rollout blocking and recovery in an isolated environment. Fresh installations also need the bootstrap work described above.
+- Application and GitOps configuration share one repository. Infrastructure-only pushes currently trigger unnecessary image builds. Consider path filters and separate validation for deployment changes.
+- The workflow cancels older runs in the same concurrency group, but concurrent pushes can still conflict with the bot update. Consider checking the branch head before pushing and handling rejected updates.
+- The backend was `OOMKilled` during concurrent user registration. Investigate peak memory usage against the 256 MiB limit before changing resources. The root cause remains open.
+- The reported desktop unread badge issue could not be reproduced.
 
 ## Local setup in WSL
 
