@@ -1,0 +1,26 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: messageops
+  namespace: argocd
+spec:
+  project: default
+
+  source:
+    repoURL: https://github.com/oriyahazan/MessageOps.git
+    targetRevision: main
+    path: helm/messageops
+    helm:
+      releaseName: messageops
+      valueFiles:
+        - values-local.yaml
+        - values-gitops.yaml
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: messageops
+
+  syncPolicy:
+    automated:
+      prune: false
+      selfHeal: true

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { LiveWorkspace } from "../app/frontend/live.mjs";
 import { applyFrame, applyMessage, discoverConversations, markRead } from "../app/frontend/recovery.mjs";
@@ -17,7 +18,7 @@ const message = (id, position, sender = "peer") => ({
 });
 const caughtUp = (id, position) => ({ type: "caught_up", conversation_id: id, position: String(position) });
 
-function setup(t, rows, { limit = 16, poll = () => assert.fail("Unexpected poll"), account = owner() } = {}) {
+function mockBrowser(t, extra = {}) {
   const sockets = [];
   class Socket {
     constructor(url) {
@@ -30,12 +31,17 @@ function setup(t, rows, { limit = 16, poll = () => assert.fail("Unexpected poll"
     receive(frame) { this.onmessage({ data: JSON.stringify(frame) }); }
   }
   t.mock.method(Math, "random", () => 0.5);
-  const globals = { WebSocket: Socket, location: { origin: "https://example.test", protocol: "https:" }, navigator: { onLine: true } };
+  const globals = { ...extra, WebSocket: Socket, location: { origin: "https://example.test", protocol: "https:" }, navigator: { onLine: true } };
   for (const [name, value] of Object.entries(globals)) {
     const previous = Object.getOwnPropertyDescriptor(globalThis, name);
     Object.defineProperty(globalThis, name, { configurable: true, value });
     t.after(() => previous ? Object.defineProperty(globalThis, name, previous) : delete globalThis[name]);
   }
+  return sockets;
+}
+
+function setup(t, rows, { limit = 16, poll = () => assert.fail("Unexpected poll"), account = owner() } = {}) {
+  const sockets = mockBrowser(t);
   discoverConversations(account, rows);
   const updates = [];
   const live = new LiveWorkspace(account, limit, poll, (state) => updates.push(state?.id),
@@ -203,4 +209,71 @@ test("an in-flight poll cannot overtake WebSocket replay during promotion", asyn
   sockets[1].receive(caughtUp("b", 2));
   assert.deepEqual([...state("b").unread], ["b-2"]);
   assert.equal(state("b").messages.size, 2);
+});
+
+test("inactive chat badges count unique incoming messages and clear on opening at latest", async (t) => {
+  // Exercise the workspace event handlers with a visible history that fits on screen.
+  function element() {
+    return {
+      dataset: {}, children: [], classList: { add() {} }, scrollHeight: 0, clientHeight: 0,
+      setAttribute() {}, removeAttribute() {}, focus() {}, reset() {},
+      getBoundingClientRect: () => ({ top: 0 }),
+      append(...nodes) { this.children.push(...nodes); },
+      replaceChildren(...nodes) { this.children = nodes; },
+    };
+  }
+  const html = readFileSync(new URL("../app/frontend/index.html", import.meta.url), "utf8");
+  const nodes = new Map([...html.matchAll(/ id="([^"]+)"/g)].map(([, id]) => [id, element()]));
+  const get = (id) => nodes.get(id);
+  const claims = btoa(JSON.stringify({ sub: "self", exp: Date.now() / 1000 + 60 }));
+  const responses = {
+    "/api/auth/login": { access_token: `test.${claims}.test` },
+    "/api/conversations/sync": [{ ...row("a"), user_two_id: "other" }, row("b", "1")],
+    "/api/users?limit=100&offset=0": [{ id: "peer", username: "Peer" }, { id: "other", username: "Other" }],
+    "/api/conversations/a/messages": { items: [], next_cursor: null },
+    "/api/conversations/b/messages": { items: [], next_cursor: null },
+  };
+  let render;
+  const sockets = mockBrowser(t, {
+    document: {
+      getElementById: get, createElement: element, createDocumentFragment: element,
+      visibilityState: "visible", querySelector: () => ({ content: "16" }), addEventListener() {},
+    },
+    window: { addEventListener() {} },
+    requestAnimationFrame(callback) { render = callback; return 1; },
+    cancelAnimationFrame() {},
+    fetch: async (path) => ({ ok: true, json: async () => responses[path] }),
+  });
+  await import("../app/frontend/workspace.mjs");
+  get("username").value = "Self";
+  await get("credentials").onsubmit({ preventDefault() {} });
+  try {
+    await new Promise(setImmediate);
+    const [socket] = sockets;
+    socket.onopen();
+    socket.receive({ type: "auth_ok" });
+    const chat = (id) => get("conversation-list").children.find(node => node.dataset.conversation === id);
+    const badge = (id) => chat(id).children.at(-1).children.find(node => node.className === "unread-badge");
+    chat("a").onclick();
+    socket.receive(caughtUp("a", 0));
+    socket.receive(message("b", 1));
+    socket.receive(caughtUp("b", 1));
+    render();
+    assert.equal(badge("b"), undefined);
+
+    socket.receive(message("b", 2));
+    render();
+    assert.equal(String(badge("b").textContent), "1");
+
+    socket.receive(message("a", 1, "other"));
+    socket.receive(message("b", 2)); // Duplicate delivery
+    socket.receive(message("b", 3));
+    render();
+    assert.equal(badge("a"), undefined);
+    assert.equal(String(badge("b").textContent), "2");
+    chat("b").onclick();
+    assert.equal(badge("b"), undefined);
+  } finally {
+    get("logout").onclick();
+  }
 });
