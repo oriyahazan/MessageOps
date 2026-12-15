@@ -1,11 +1,11 @@
 backend:
   image:
     repository: docker.io/oriyahazan/messageops
-    tag: "7637b506748ade0e04ee286208528c08df95139d"
+    tag: "a38caf555371e68a0a1d2d990ef738a4cef47b54"
     pullPolicy: IfNotPresent
 
 migration:
   image:
     repository: docker.io/oriyahazan/messageops
-    tag: "7637b506748ade0e04ee286208528c08df95139d"
+    tag: "a38caf555371e68a0a1d2d990ef738a4cef47b54"
     pullPolicy: IfNotPresent
