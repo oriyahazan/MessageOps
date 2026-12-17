@@ -27,3 +27,7 @@ migration:
 
 redis:
   enabled: true
+
+monitoring:
+  serviceMonitor:
+    enabled: true

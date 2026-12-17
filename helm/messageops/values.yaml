@@ -108,3 +108,10 @@ redis:
     limits:
       cpu: 250m
       memory: 128Mi
+
+monitoring:
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    path: /metrics
+    release: monitoring

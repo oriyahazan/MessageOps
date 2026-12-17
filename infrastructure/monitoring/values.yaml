@@ -1,0 +1,117 @@
+alertmanager:
+  enabled: false
+defaultRules:
+  rules:
+    alertmanager: false
+    etcd: false
+    kubeControllerManager: false
+    kubeProxy: false
+    kubeSchedulerAlerting: false
+    kubeSchedulerRecording: false
+grafana:
+  admin:
+    existingSecret: monitoring-grafana-admin
+    passwordKey: admin-password
+    userKey: admin-user
+  enabled: true
+  ingress:
+    enabled: false
+  persistence:
+    enabled: false
+  resources:
+    limits:
+      cpu: 300m
+      memory: 512Mi
+    requests:
+      cpu: 50m
+      memory: 256Mi
+  service:
+    type: ClusterIP
+  sidecar:
+    resources:
+      limits:
+        cpu: 100m
+        memory: 128Mi
+      requests:
+        cpu: 10m
+        memory: 32Mi
+kube-state-metrics:
+  resources:
+    limits:
+      cpu: 200m
+      memory: 256Mi
+    requests:
+      cpu: 25m
+      memory: 64Mi
+kubeControllerManager:
+  enabled: false
+kubeEtcd:
+  enabled: false
+kubeProxy:
+  enabled: false
+kubeScheduler:
+  enabled: false
+prometheus:
+  ingress:
+    enabled: false
+  prometheusSpec:
+    evaluationInterval: 30s
+    replicas: 1
+    resources:
+      limits:
+        cpu: 750m
+        memory: 1Gi
+      requests:
+        cpu: 100m
+        memory: 384Mi
+    retention: 6h
+    retentionSize: 512MB
+    scrapeInterval: 30s
+    serviceMonitorNamespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values:
+            - monitoring
+            - messageops
+    serviceMonitorSelector:
+      matchLabels:
+        release: monitoring
+    storageSpec:
+      emptyDir:
+        sizeLimit: 2Gi
+  service:
+    type: ClusterIP
+prometheus-node-exporter:
+  resources:
+    limits:
+      cpu: 200m
+      memory: 128Mi
+    requests:
+      cpu: 25m
+      memory: 32Mi
+prometheusOperator:
+  admissionWebhooks:
+    patch:
+      resources:
+        limits:
+          cpu: 100m
+          memory: 64Mi
+        requests:
+          cpu: 10m
+          memory: 32Mi
+  prometheusConfigReloader:
+    resources:
+      limits:
+        cpu: 100m
+        memory: 64Mi
+      requests:
+        cpu: 10m
+        memory: 32Mi
+  resources:
+    limits:
+      cpu: 300m
+      memory: 256Mi
+    requests:
+      cpu: 50m
+      memory: 64Mi
