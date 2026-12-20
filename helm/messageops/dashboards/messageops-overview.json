@@ -67,7 +67,7 @@
           "description": "",
           "id": 1,
           "links": [],
-          "title": "Backend Status",
+          "title": "Backend Scrape Status",
           "vizConfig": {
             "group": "stat",
             "kind": "VizConfig",
@@ -239,7 +239,7 @@
                   "values": false
                 },
                 "showPercentChange": false,
-                "textMode": "value_and_name",
+                "textMode": "value",
                 "wideLayout": true
               }
             },
